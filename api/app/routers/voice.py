@@ -63,6 +63,7 @@ from app.services.leads import LeadService
 from app.services.program_context import ProgramContextService
 from app.services.voice_calls import VoiceCallService
 from app.services.voice_context import VoiceContext, VoiceContextService
+from app.services.voice_eligibility import EligibilityService
 from app.services.voice_followup import VoiceFollowupService
 from app.services.voice_history import CallWithLead, VoiceCallHistoryService
 from app.services.voice_postcall import CallSummarizer, extractions_from_payload
@@ -301,6 +302,14 @@ async def trigger_voice_call(
     """
     _require(scope, "log_calls")
     lead = await calls.resolve_lead(lead_id=payload.lead_id, phone=payload.phone)
+
+    # Consent and the calling window, if this workspace configured either.
+    # Here rather than in the UI because a hidden button is not a boundary —
+    # anything holding a token can POST this route directly, and the thing on
+    # the other side of it is a real phone ringing.
+    decision = await EligibilityService(scope.session, scope.workspace).check(lead)
+    if not decision.allowed:
+        raise api_error(403, decision.code or "call_not_permitted", decision.message or "")
 
     # A follow-up is refused, not downgraded to a first call. Silently placing
     # the wrong conversation would have the agent open with "last time you were

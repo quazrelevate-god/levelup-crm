@@ -20,6 +20,7 @@ import { Label as FieldLabel } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import { useAuth } from '@/features/auth/context'
 import { useLeadFields } from '@/features/fields/api'
+import { CallEligibilityCard } from '@/features/voice/CallEligibilityCard'
 import {
   useCreateVoiceExtractionMapping,
   useDeleteVoiceExtractionMapping,
@@ -171,6 +172,8 @@ export function VoiceExtractionSettingsPage() {
         </div>
         <Button onClick={beginCreate}>Add mapping</Button>
       </div>
+
+      <CallEligibilityCard workspaceId={workspaceId} leadFields={editableFields} />
 
       {error ? (
         <div className="border-destructive/40 bg-destructive/10 text-destructive rounded-md border p-3 text-sm">

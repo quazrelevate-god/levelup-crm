@@ -23,6 +23,10 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 __all__ = [
+    "CallEligibilityRead",
+    "CallEligibilityUpdate",
+    "CallingWindowPayload",
+    "ConsentFieldRef",
     "ExtractionRead",
     "VoiceCallDetailRead",
     "VoiceCallLeadRef",
@@ -323,3 +327,62 @@ class VoiceCallDetailRead(VoiceCallSummaryRead):
     call_log_id: uuid.UUID | None = None
     summary_error: str | None = None
     last_error: str | None = None
+
+
+class CallingWindowPayload(BaseModel):
+    """The hours a workspace permits AI calls, in the workspace's timezone.
+
+    `weekdays` is Monday-0, matching `date.weekday()`. Omitted or empty means
+    every day; integers rather than names so no language enters a stored value.
+    """
+
+    start: dt.time
+    end: dt.time
+    weekdays: list[int] | None = Field(default=None, max_length=7)
+
+    @field_validator("weekdays")
+    @classmethod
+    def _valid_days(cls, value: list[int] | None) -> list[int] | None:
+        if value is None:
+            return None
+        if any(day < 0 or day > 6 for day in value):
+            raise ValueError("weekdays are 0 (Monday) to 6 (Sunday)")
+        return sorted(set(value))
+
+    @model_validator(mode="after")
+    def _not_empty(self) -> CallingWindowPayload:
+        # "09:00 to 09:00" is almost certainly a typo, and the window it
+        # describes is empty — it would refuse every call, around the clock.
+        # Refusing it here is friendlier than letting a workspace discover it.
+        if self.start == self.end:
+            raise ValueError("start and end cannot be the same time")
+        return self
+
+
+class ConsentFieldRef(BaseModel):
+    """Which field records consent. Label and key, never a lead's value."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    key: str
+    label: str
+
+
+class CallEligibilityUpdate(BaseModel):
+    """Both parts optional and independent; both null switches the gate off."""
+
+    consent_field_id: uuid.UUID | None = None
+    window: CallingWindowPayload | None = None
+
+
+class CallEligibilityRead(BaseModel):
+    """What is configured, plus the timezone the window is read in.
+
+    `timezone` is echoed because a window is meaningless without it, and the
+    operator setting "09:00-20:00" needs to see which 09:00 that is.
+    """
+
+    consent_field: ConsentFieldRef | None
+    window: CallingWindowPayload | None
+    timezone: str
