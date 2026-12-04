@@ -2228,6 +2228,22 @@ export async function stubApi(page: Page, options: StubOptions = {}): Promise<St
       })
     }
 
+    // --- notifications (docs/17) -----------------------------------------
+    // The bell mounts in the app shell, so every signed-in page asks for its
+    // unread count. Served here rather than left to the 404 fallthrough: a
+    // failing count would render the bell's error state on every spec.
+    if (path.endsWith('/notifications/unread-count')) {
+      return json(route, 200, { unread: 0 })
+    }
+
+    if (path.endsWith('/notifications/mark-read')) {
+      return json(route, 200, { unread: 0 })
+    }
+
+    if (path.endsWith('/notifications')) {
+      return json(route, 200, { items: [], total: 0, limit: 20, offset: 0 })
+    }
+
     if (path.endsWith('/changesets')) {
       return json(route, 200, { items: CHANGESETS, total: CHANGESETS.length, limit: 50, offset: 0 })
     }

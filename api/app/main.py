@@ -32,6 +32,7 @@ from app.routers import intake as intake_router
 from app.routers import integrations as integrations_router
 from app.routers import leads as leads_router
 from app.routers import members as members_router
+from app.routers import notifications as notifications_router
 from app.routers import permission_templates as permission_templates_router
 from app.routers import pipeline as pipeline_router
 from app.routers import reports as reports_router
@@ -155,6 +156,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(routing_router.router, prefix=tenant_prefix)
     app.include_router(integrations_router.router, prefix=tenant_prefix)
     app.include_router(reports_router.router, prefix=tenant_prefix)
+    app.include_router(notifications_router.router, prefix=tenant_prefix)
     # The CRM-side voice-context system (docs/09). No Bolna call happens
     # here or anywhere downstream of it yet — see the router's docstring.
     app.include_router(voice_router.router, prefix=tenant_prefix)

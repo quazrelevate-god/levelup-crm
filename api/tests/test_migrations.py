@@ -71,6 +71,9 @@ EXPECTED_REVISIONS = [
     # Post-call automation (docs/13): each call's transcript, duration,
     # summary and call-log link on its execution row.
     "0016_voice_post_call",
+    # In-app notifications (docs/17): one row per recipient per event, so
+    # per-person read state has somewhere to live.
+    "0017_notifications",
 ]
 
 
@@ -177,6 +180,12 @@ async def test_no_enum_in_the_database_encodes_business_taxonomy(
         # is kept verbatim in a text column, because a vendor's words are not
         # ours to freeze into the schema either.
         "voice_call_status",
+        # M11 — what an in-app notification is about: a lead arrived, an AI
+        # call finished, an AI call failed, an extraction needs checking. Four
+        # events the *product* raises. A customer does not invent these and
+        # cannot rename them; what any of them says about a lead is assembled
+        # at read time from that workspace's own fields.
+        "notification_kind",
     }
 
     # And the harder check: no enum *value* anywhere names a business concept.

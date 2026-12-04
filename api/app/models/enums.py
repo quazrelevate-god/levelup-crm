@@ -146,6 +146,21 @@ class SystemActionKind(enum.StrEnum):
     CUSTOM = "CUSTOM"
 
 
+class NotificationKind(enum.StrEnum):
+    """What an in-app notification is about.
+
+    Product events, not customer vocabulary: a lead arrived, an AI call
+    finished, an AI call failed, an extraction disagreed with what is stored.
+    A workspace does not invent these, which is why they are in code — the
+    same reasoning that puts `SystemActionKind` here.
+    """
+
+    NEW_LEAD = "NEW_LEAD"
+    AI_CALL_COMPLETED = "AI_CALL_COMPLETED"
+    AI_CALL_FAILED = "AI_CALL_FAILED"
+    EXTRACTION_MISMATCH = "EXTRACTION_MISMATCH"
+
+
 class PermissionGrant(enum.StrEnum):
     """The four independent grants in the field matrix (§6.4).
 

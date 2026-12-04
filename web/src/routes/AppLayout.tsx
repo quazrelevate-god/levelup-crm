@@ -4,6 +4,7 @@ import { Menu, Settings2, X } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import { useAuth } from '@/features/auth/context'
+import { NotificationBell } from '@/features/notifications/NotificationBell'
 import { ThemeToggle } from '@/features/theme/ThemeToggle'
 import { PRIMARY_NAV, WORKSPACE_NAV, isActive, type NavLink as NavLinkSpec } from '@/routes/nav'
 import { cn } from '@/lib/utils'
@@ -209,6 +210,7 @@ export function AppLayout() {
             <span className="text-muted-foreground hidden max-w-[24ch] truncate text-sm sm:inline">
               {user?.email}
             </span>
+            <NotificationBell workspaceId={activeWorkspaceId} />
             <ThemeToggle />
             {memberships.length > 1 ? (
               <Button variant="outline" size="sm" asChild>

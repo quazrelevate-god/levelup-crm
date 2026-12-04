@@ -30,10 +30,11 @@ from typing import Any, ClassVar
 from sqlalchemy import func, select
 
 from app.errors import api_error
-from app.models.enums import ChangesetSource, SystemActionKind
+from app.models.enums import ChangesetSource, NotificationKind, SystemActionKind
 from app.models.field import CustomActionType
 from app.models.integration import OutboxEvent, WebhookEndpoint
 from app.models.lead import Action, Changeset, Lead
+from app.services.notifications import NotificationWriter
 from app.tenancy.session import ScopedSession
 
 __all__ = ["ActionWriter", "FieldDelta"]
@@ -74,6 +75,9 @@ class ActionWriter:
         self._session = session
         self._actor_id = actor_id
         self._changeset: Changeset | None = None
+        #: Set in `open_changeset` alongside `_endpoints`, for the same reason.
+        self._notifier = NotificationWriter(session, actor_id=actor_id)
+        self._notify_new_leads = False
         #: Endpoints subscribed in this workspace, loaded once in
         #: `open_changeset`. Held so `_append` can queue outbound events
         #: synchronously — see `_publish`.
@@ -112,6 +116,15 @@ class ActionWriter:
             )
         )
         self._endpoints = list(rows.scalars().all())
+
+        # A new lead is worth somebody's attention when a person or a form
+        # produced it. A 50,000-row import is not: fanning that out would
+        # write a notification per lead per admin and make the bell useless
+        # precisely when the workspace is busiest. The import *job* is the
+        # right place to report an import, and it already does.
+        self._notify_new_leads = source in (ChangesetSource.INTAKE, ChangesetSource.SINGLE_EDIT)
+        if self._notify_new_leads:
+            await self._notifier.prepare()
         return changeset
 
     @property
@@ -221,7 +234,10 @@ class ActionWriter:
             )
 
     def record_created(self, lead: Lead) -> Action:
-        return self._append(lead, kind=SystemActionKind.LEAD_CREATED)
+        action = self._append(lead, kind=SystemActionKind.LEAD_CREATED)
+        if self._notify_new_leads:
+            self._notifier.add(kind=NotificationKind.NEW_LEAD, lead=lead)
+        return action
 
     def record_field_changes(self, lead: Lead, deltas: Sequence[FieldDelta]) -> list[Action]:
         """One `FIELD_CHANGE` per changed field, all sharing one changeset.

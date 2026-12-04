@@ -126,7 +126,12 @@ export function LeadsPage() {
   const [builderOpen, setBuilderOpen] = useState(false)
   const [columnsOpen, setColumnsOpen] = useState(false)
   const [saveOpen, setSaveOpen] = useState(false)
-  const [selectedId, setSelectedId] = useState<string | null>(null)
+  // Seeded from `?lead=` for the same reason the quick filters are seeded
+  // from the URL: a notification, or any other link into a particular lead,
+  // has to be able to open it. Only the initial value comes from the URL —
+  // clicking a row afterwards does not push history, because a detail panel
+  // is a selection, not a page.
+  const [selectedId, setSelectedId] = useState<string | null>(() => searchParams.get('lead'))
   const [distributeOpen, setDistributeOpen] = useState(false)
   const [distributeError, setDistributeError] = useState<string | null>(null)
   const [createOpen, setCreateOpen] = useState(false)

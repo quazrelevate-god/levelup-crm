@@ -57,6 +57,7 @@ from app.fields.rendering import render_for_voice
 from app.integrations.bolna import BolnaCallRequest, BolnaClient, BolnaSettings
 from app.models.enums import (
     ChangesetSource,
+    NotificationKind,
     StageKind,
     SystemActionKind,
     VoiceCallPurpose,
@@ -71,6 +72,7 @@ from app.schemas.voice import VoiceExecutionWebhook
 from app.services.actions import ActionWriter
 from app.services.lead_context import LeadContextBuilder
 from app.services.leads import LeadService
+from app.services.notifications import NotificationWriter
 from app.services.program_context import ProgramContextService
 from app.services.voice_context import VoiceContext, VoiceContextService
 from app.services.voice_extraction import ExtractionOutcome, VoiceExtractionService
@@ -1186,6 +1188,41 @@ class VoiceCallService:
         # The stage the outcome implies, in its own AUTOMATION changeset so an
         # operator can undo the move without undoing the call log.
         await self._move_stage_for_outcome(lead, call)
+
+        # Tell the people who watch this lead, in the same transaction as the
+        # call record itself — a committed call that nobody was told about, or
+        # a notification about a call that rolled back, are both worse than
+        # either succeeding or failing together.
+        #
+        # `_actor_id` is None on the webhook path (Bolna is not a member), so
+        # nobody is excluded as "the actor" here: the member who pressed the
+        # button is told the outcome, which is the whole point.
+        notifier = NotificationWriter(self._session, actor_id=self._actor_id)
+        await notifier.prepare()
+        if call.failed:
+            notifier.add(
+                kind=NotificationKind.AI_CALL_FAILED,
+                lead=lead,
+                call_id=row.id,
+                # The provider's own status, not a parsed reason: this is the
+                # word the operator will see in Bolna's dashboard too.
+                context={"reason": f"Provider status: {call.status}." if call.status else ""},
+            )
+        else:
+            notifier.add(
+                kind=NotificationKind.AI_CALL_COMPLETED, lead=lead, call_id=row.id
+            )
+            # A second, separate notification rather than a longer first one:
+            # "the call is done" and "the CRM would not accept what the AI
+            # heard" are different jobs for different people, and only one of
+            # them needs doing today.
+            if extraction.noted:
+                notifier.add(
+                    kind=NotificationKind.EXTRACTION_MISMATCH,
+                    lead=lead,
+                    call_id=row.id,
+                    context={"unapplied": len(extraction.noted)},
+                )
 
         row.completed_at = now
         row.status = VoiceCallStatus.FAILED if call.failed else VoiceCallStatus.COMPLETED

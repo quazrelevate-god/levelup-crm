@@ -29,18 +29,33 @@ function base(workspaceId: string): string {
   return `/workspaces/${workspaceId}`
 }
 
+/** How often an open lead list re-checks for leads that arrived meanwhile. */
+export const LEAD_LIST_POLL_MS = 60_000
+
 /**
  * The lead list, filtered.
  *
  * `keepPreviousData` matters more here than it looks: without it, paging or
  * changing a sort blanks the table for the length of a round trip, and on a
- * 50,000-lead workspace that reads as the filter having broken.
+ * 50,000-lead workspace that reads as the filter having broken. It is also
+ * what makes the poll below invisible: a refetch swaps the rows in place
+ * instead of flashing an empty table every minute.
+ *
+ * **The poll.** A lead that arrives from an ad form should appear without
+ * somebody pressing reload. A minute, not the badge's thirty seconds: this
+ * request filters and projects a page of leads, where the badge is a count
+ * over a partial index, so it is the more expensive of the two by a wide
+ * margin and nobody is watching the list for a specific second. Background
+ * tabs do not poll at all — `refetchIntervalInBackground` stays false, so a
+ * forgotten tab costs nothing until it is looked at again.
  */
 export function useLeadSearch(workspaceId: string, request: LeadSearchRequest) {
   return useQuery({
     queryKey: ['lead-search', workspaceId, request] as const,
     placeholderData: (previous) => previous,
     queryFn: () => api.post<Page<Lead>>(`${base(workspaceId)}/leads/search`, request),
+    refetchInterval: LEAD_LIST_POLL_MS,
+    refetchIntervalInBackground: false,
   })
 }
 
