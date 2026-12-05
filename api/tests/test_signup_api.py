@@ -83,6 +83,13 @@ async def test_signup_is_absent_unless_the_deployment_opts_in(api: AsyncClient) 
     response = await api.post("/api/v1/auth/signup", json=_BODY)
     assert response.status_code == 404, response.text
 
+    # And the body gives away nothing either. Asserting only the status let a
+    # hand-written message through once; this is the property that one broke.
+    detail = response.json()["detail"]
+    assert detail["code"] == "not_found"
+    assert "signup" not in detail["message"].casefold()
+    assert "sign up" not in detail["message"].casefold()
+
 
 async def test_the_flag_gates_the_endpoint_not_the_page(
     api: AsyncClient, db_session: AsyncSession

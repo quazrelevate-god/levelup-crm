@@ -114,7 +114,10 @@ async def signup(
     """
     settings = request.app.state.settings
     if not settings.signup_enabled:
-        raise not_found("Not found")
+        # The bare default, so the body is the same "Resource not found" every
+        # other 404 in the product gives. A message naming signup would undo
+        # the point of answering 404 rather than 403.
+        raise not_found()
 
     try:
         await limiter.check_signup(client_ip=_client_ip(request))
