@@ -40,12 +40,15 @@ from app.schemas.auth import (
     PasswordResetRequest,
     RefreshRequest,
     ResolvedPermissions,
+    SignupRequest,
+    SignupResponse,
     TokenResponse,
     UserSummary,
 )
 from app.services.auth import AuthService
 from app.services.credentials import CredentialService, IssuedResetToken, TokenPurpose
 from app.services.email import Outgoing, build_sender
+from app.services.signup import SignupService
 from app.tenancy.scoping import resolve_visible_membership_ids
 
 logger = logging.getLogger(__name__)
@@ -80,6 +83,64 @@ def _membership_summaries(memberships: list[Membership]) -> list[MembershipSumma
 
 def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
+
+
+@router.post(
+    "/auth/signup",
+    response_model=SignupResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Create a workspace of your own",
+)
+async def signup(
+    payload: SignupRequest,
+    request: Request,
+    limiter: Annotated[AuthRateLimiter, Depends(get_auth_rate_limiter)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> SignupResponse:
+    """Self-serve signup (docs/29). Off unless `SIGNUP_ENABLED` is set.
+
+    **The flag is checked here, in the endpoint.** CLAUDE.md is explicit that
+    a disabled feature returns 403 rather than hiding a menu item, and that
+    applies most sharply to this one: the signup page being absent from the
+    frontend stops nobody from posting this route directly. 404 rather than
+    403, though — a deployment that has not opted into self-serve should not
+    advertise that the capability exists at all.
+
+    It is a deployment setting rather than a workspace feature flag because
+    there is no workspace yet whose flags could be read. That is the whole
+    reason `require_feature` cannot be used here.
+
+    Answers 202 and the same body in every case. See `SignupResponse`.
+    """
+    settings = request.app.state.settings
+    if not settings.signup_enabled:
+        raise not_found("Not found")
+
+    try:
+        await limiter.check_signup(client_ip=_client_ip(request))
+    except RateLimitExceededError as exc:
+        raise api_error(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many signups from this address. Try again later.",
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
+
+    outcome = await SignupService(session, settings).sign_up(
+        email=str(payload.email),
+        full_name=payload.full_name.strip(),
+        workspace_name=payload.workspace_name.strip(),
+    )
+
+    # After the commit, never inside it: a delivered link to a workspace that
+    # a rollback removed is worse than a signup that has to be retried.
+    if outcome.issued is not None:
+        await send_credential_email(request, user=outcome.user, issued=outcome.issued)
+
+    return SignupResponse(
+        status="accepted",
+        message="Check your email for a link to finish setting up your account.",
+    )
 
 
 @router.post(
@@ -263,6 +324,24 @@ async def my_permissions(
     )
 
 
+#: Purpose -> (subject, opening sentence). An unknown purpose falls back to
+#: RESET's wording, which is the one that promises the least.
+_CREDENTIAL_WORDING: dict[str, tuple[str, str]] = {
+    TokenPurpose.INVITE: (
+        "You have been invited to a workspace",
+        "Somebody has invited you to a workspace. ",
+    ),
+    TokenPurpose.SIGNUP: (
+        "Confirm your email address",
+        "You asked to create a workspace. Confirming this address finishes it. ",
+    ),
+    TokenPurpose.RESET: (
+        "Set a new password",
+        "Somebody asked to reset the password for this address. ",
+    ),
+}
+
+
 async def send_credential_email(
     request: Request,
     *,
@@ -278,24 +357,25 @@ async def send_credential_email(
     settings = request.app.state.settings
     sender = getattr(request.app.state, "email_sender", None) or build_sender(settings)
 
-    invited = issued.purpose == TokenPurpose.INVITE
     link = f"{settings.app_base_url.rstrip('/')}/set-password?token={issued.token}"
     hours = int((issued.expires_at - dt.datetime.now(dt.UTC)).total_seconds() // 3600)
+
+    # Three purposes, three things that actually happened. Telling a
+    # self-signed-up founder that "somebody asked to reset the password for
+    # this address" would read as an intrusion, on the one mail whose whole
+    # job is to look trustworthy enough to click.
+    subject, opening = _CREDENTIAL_WORDING.get(
+        issued.purpose, _CREDENTIAL_WORDING[TokenPurpose.RESET]
+    )
 
     try:
         await sender.send(
             Outgoing(
                 to=(user.email,),
-                subject=(
-                    "You have been invited to a workspace" if invited else "Set a new password"
-                ),
+                subject=subject,
                 body=(
                     f"Hello {user.full_name},\n\n"
-                    + (
-                        "Somebody has invited you to a workspace. "
-                        if invited
-                        else "Somebody asked to reset the password for this address. "
-                    )
+                    + opening
                     + f"Use this link to choose a password:\n\n{link}\n\n"
                     f"It works once, and expires in about {max(hours, 1)} hours.\n\n"
                     "If you were not expecting this, you can ignore it — "

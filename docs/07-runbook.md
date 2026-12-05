@@ -121,8 +121,10 @@ answer worth waiting for.
 
 ## 7. Somebody cannot sign in
 
-The workspace model is **invite-only**. There is no registration; an account
-exists because somebody invited it.
+The workspace model is **invite-only by default**: an account exists because
+somebody invited it. A deployment that sets `SIGNUP_ENABLED=true` also accepts
+self-serve signups, each of which creates a workspace of its own — see
+`docs/29-self-serve-signup.md`. Everything below assumes the default.
 
 ### The very first account
 
@@ -136,7 +138,9 @@ cd api && uv run python -m app.bootstrap \
 
 It prints a single-use link for the owner to set their password, and refuses if
 the deployment already has users. There is deliberately no endpoint for this —
-one that minted the first owner would be one an attacker races you to.
+one that minted the first *owner of the deployment* would be one an attacker
+races you to, and `POST /auth/signup` does not do it either: it creates a new
+workspace for the signer and never touches an existing one.
 
 **There are no default credentials.** Nothing in this codebase creates an
 `admin@example.com` or anything like it; if a sign-in is being rejected on a

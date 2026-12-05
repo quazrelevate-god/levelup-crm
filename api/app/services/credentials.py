@@ -1,9 +1,10 @@
 """Issuing and redeeming password-set tokens (M11).
 
 This is how every account in the product comes to have a password. The workspace
-model is invite-only: there is no registration endpoint, so an invitation and a
-forgotten-password reset are the same act — prove control of an address, choose
-a credential — and they share one implementation.
+model is invite-only by default, and self-serve signup (docs/29) mints a token
+here rather than taking a password of its own — so an invitation, a signup and a
+forgotten-password reset are all the same act: prove control of an address,
+choose a credential. They share one implementation.
 
 Five properties, each of which is the whole point of the code around it:
 
@@ -44,6 +45,7 @@ from app.models import PasswordResetToken, RefreshToken, User
 __all__ = [
     "INVITE_TTL",
     "RESET_TTL",
+    "SIGNUP_TTL",
     "CredentialService",
     "IssuedResetToken",
     "TokenPurpose",
@@ -51,8 +53,22 @@ __all__ = [
 
 #: Long enough to survive a weekend in an inbox.
 INVITE_TTL = dt.timedelta(days=7)
+#: A signup link proves control of a mailbox, so it wants to be short — but
+#: not RESET's hour, which is sized for somebody already at the keyboard
+#: waiting for mail. A day covers "I signed up, then went to a meeting"
+#: without leaving an unverified account claimable for a week.
+SIGNUP_TTL = dt.timedelta(hours=24)
 #: Short, because the person asked for it moments ago.
 RESET_TTL = dt.timedelta(hours=1)
+
+#: Purpose -> how long its link lives. A purpose absent from this map gets
+#: RESET's hour, which is the conservative end: a new purpose that forgets to
+#: register here expires too soon rather than lasting too long.
+_TTL_BY_PURPOSE: dict[str, dt.timedelta] = {
+    "INVITE": INVITE_TTL,
+    "SIGNUP": SIGNUP_TTL,
+    "RESET": RESET_TTL,
+}
 
 #: 32 bytes of urlsafe randomness — guessing is not a strategy.
 _TOKEN_BYTES = 32
@@ -61,6 +77,12 @@ _TOKEN_BYTES = 32
 class TokenPurpose:
     INVITE = "INVITE"
     RESET = "RESET"
+    #: Self-serve signup (docs/29). Its own purpose rather than INVITE's
+    #: because the two are not the same claim: an invite says a colleague
+    #: already vouched for this address, a signup says only that somebody
+    #: typed it. The distinction is visible in the audit trail, and it earns
+    #: the shorter TTL below.
+    SIGNUP = "SIGNUP"
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,7 +113,7 @@ class CredentialService:
         to still work after the newer one was acted on.
         """
         moment = now or dt.datetime.now(dt.UTC)
-        ttl = INVITE_TTL if purpose == TokenPurpose.INVITE else RESET_TTL
+        ttl = _TTL_BY_PURPOSE.get(purpose, RESET_TTL)
 
         await self._session.execute(
             update(PasswordResetToken)

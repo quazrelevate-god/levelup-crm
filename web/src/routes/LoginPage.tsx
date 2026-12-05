@@ -8,6 +8,7 @@ import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { useAuth } from '@/features/auth/context'
+import { SIGNUP_ENABLED } from '@/features/auth/signup'
 
 /**
  * Messages for the codes login can answer with.
@@ -122,6 +123,15 @@ export function LoginPage() {
               >
                 Forgotten your password?
               </Link>
+
+              {/* Only where the operator opted into self-serve. On an
+                  invite-only deployment this link would lead to a form the
+                  API answers 404 to, so it is absent rather than broken. */}
+              {SIGNUP_ENABLED ? (
+                <Link to="/signup" className="text-center text-xs underline">
+                  Create a workspace
+                </Link>
+              ) : null}
             </form>
           </CardContent>
         </Card>

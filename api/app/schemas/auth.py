@@ -15,6 +15,8 @@ __all__ = [
     "PasswordResetConfirm",
     "PasswordResetRequest",
     "RefreshRequest",
+    "SignupRequest",
+    "SignupResponse",
     "TokenResponse",
     "UserSummary",
     "WorkspaceSummary",
@@ -24,6 +26,44 @@ __all__ = [
 # password manager's generated passphrase fits.
 MIN_PASSWORD_LENGTH = 12
 MAX_PASSWORD_LENGTH = 200
+
+
+class SignupRequest(BaseModel):
+    """Create a workspace of your own (docs/29).
+
+    `extra="forbid"` is load-bearing rather than tidy. The one thing signup
+    must never accept is a way to name an existing tenant — a `workspace_id`,
+    a slug, an invite code — so a client that sends one is refused outright
+    instead of having it quietly ignored. A field silently dropped today is a
+    field somebody wires up tomorrow.
+
+    No password field, either. The address is proved by the mailbox, and the
+    password is chosen on `/set-password` through the same path an invited
+    colleague uses.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    email: EmailStr
+    full_name: str = Field(min_length=1, max_length=200)
+    #: The new workspace's name. Duplicates are fine — `_unique_slug` gives it
+    #: its own slug, because two real companies may share a name.
+    workspace_name: str = Field(min_length=1, max_length=200)
+
+
+class SignupResponse(BaseModel):
+    """Deliberately uninformative.
+
+    Identical whether an account was created, a link re-sent, or nothing done
+    because the address is already in use. Anything else makes signup an
+    oracle for "is this person a customer", which `password-reset/request`
+    refuses to be for the same reason.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    status: str
+    message: str
 
 
 class LoginRequest(BaseModel):

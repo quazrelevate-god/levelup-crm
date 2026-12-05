@@ -204,6 +204,34 @@ class Settings(BaseSettings):
     #: verifies `tally-signature` over the raw request body.
     tally_signing_secret: str | None = None
 
+    # --- Self-serve signup (docs/29) ---------------------------------------
+    #: Whether `POST /auth/signup` exists at all. **Off by default, and that
+    #: is a product decision rather than caution.** This deployment's model is
+    #: invite-only (`docs/07-runbook.md` §7); switching this on moves it to
+    #: self-serve, where anybody with an email address can create a workspace.
+    #:
+    #: Deployment-level, not a workspace feature flag, because at signup there
+    #: is no workspace yet to read a flag from. It gates the endpoint — a
+    #: disabled signup is a 403, never merely a hidden button.
+    signup_enabled: bool = False
+
+    #: The per-minute AI-call rate a self-signed-up workspace's wallet starts
+    #: on, at a zero balance.
+    #:
+    #: It must stay **non-zero**, and that is a security property rather than
+    #: a pricing one. `WalletService.ensure_can_call` refuses only when a
+    #: minute costs more than the balance, so a zero rate — like no wallet at
+    #: all — is unmetered, and an unmetered workspace dials freely on this
+    #: deployment's single shared Bolna key. The number itself is a pricing
+    #: decision; only its being above zero keeps a stranger from spending the
+    #: operator's call credits.
+    signup_wallet_rate_per_minute: Decimal = Decimal("5.00")
+
+    #: Signups allowed per IP per window. Low on purpose: a legitimate person
+    #: signs up once, and each attempt provisions a whole workspace.
+    signup_rate_limit_ip_attempts: int = 5
+    signup_rate_limit_window_seconds: int = 3600
+
     # --- Scheduler (M8) ----------------------------------------------------
     #: How often the cron tick runs. A schedule is due if its cron matched at
     #: any point since the last tick, so this is a resolution knob rather than

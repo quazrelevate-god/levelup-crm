@@ -1,7 +1,9 @@
 """Creating the first account in a deployment (M11).
 
-The workspace model is invite-only: there is no registration endpoint, and an
-account exists because somebody with an account invited it. Which leaves the
+The workspace model is invite-only by default — an account exists because
+somebody with an account invited it. (A deployment may enable self-serve signup,
+docs/29; it creates workspaces of its own and does nothing for the case below,
+which is why this command's guard is unchanged.) Which leaves the
 obvious hole — **a fresh deployment has no accounts, so nobody can invite the
 first one.** Invite-only is a closed loop until something opens it from outside,
 and that something has to be an operator with shell access rather than an

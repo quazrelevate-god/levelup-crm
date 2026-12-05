@@ -49,6 +49,25 @@ class AuthRateLimiter:
         self._refresh_token_limit = settings.refresh_rate_limit_attempts
         self._refresh_ip_limit = settings.refresh_rate_limit_ip_attempts
         self._refresh_window = settings.refresh_rate_limit_window_seconds
+        self._signup_ip_limit = settings.signup_rate_limit_ip_attempts
+        self._signup_window = settings.signup_rate_limit_window_seconds
+
+    # --- signup ------------------------------------------------------------
+
+    async def check_signup(self, *, client_ip: str) -> None:
+        """Budget signup attempts per IP.
+
+        By IP only, deliberately. The email cannot be a budget here the way it
+        is for login: every signup presents a *different* address, so an
+        email counter would read 1 forever while one host created a thousand
+        workspaces. Each one provisions a workspace, its templates, its stages
+        and a wallet, so the cost of an unbudgeted signup is far above a
+        failed login's.
+        """
+        await self._check(
+            window=self._signup_window,
+            budgets=[(f"signup:ip:{client_ip}", self._signup_ip_limit)],
+        )
 
     # --- login -------------------------------------------------------------
 

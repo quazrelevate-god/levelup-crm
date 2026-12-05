@@ -25,6 +25,7 @@ import unicodedata
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import select
@@ -42,6 +43,7 @@ from app.models import (
     User,
     Workspace,
 )
+from app.models.billing import Wallet
 from app.models.enums import PermissionGrant
 from app.models.permission import TemplateFieldGrant
 from app.services.fields import BUILTIN_FIELDS
@@ -498,11 +500,26 @@ class WorkspaceProvisioner:
         timezone: str = "Asia/Kolkata",
         currency: str = "INR",
         seat_limit: int = 3,
+        metered_rate: Decimal | None = None,
     ) -> tuple[Workspace, Membership]:
         """Create the workspace and make `owner` its first licensed member.
 
         The owner gets Root: a workspace whose only administrator can be locked
         out by an editable template is a support ticket waiting to happen.
+
+        `metered_rate` gives the workspace a wallet at a zero balance and that
+        price a minute. **Default None, meaning no wallet — unmetered.** That
+        is deliberate and matches what every caller got before this parameter
+        existed: an operator provisioning a customer decides the plan
+        afterwards, and starting them refused would be wrong.
+
+        Self-serve signup (`docs/29`) passes a rate, because unmetered is the
+        wrong default for a workspace nobody vouched for.
+        `WalletService.ensure_can_call` returns early when there is no wallet
+        — "unmetered workspaces are never refused" — and AI calls run on the
+        deployment's one shared Bolna key, so a stranger's workspace without a
+        wallet spends the operator's credits. A wallet at a non-zero rate and
+        a zero balance answers 402 until somebody tops it up.
         """
         workspace = Workspace(
             name=name,
@@ -555,6 +572,25 @@ class WorkspaceProvisioner:
             )
             self._session.add(membership)
             await self._session.flush()
+
+            if metered_rate is not None:
+                # In the caller's transaction, so a workspace never exists
+                # without the wallet it was provisioned with.
+                #
+                # `workspace_id` is passed explicitly, as `Membership` above
+                # does. The bound scope filters *reads*; it does not fill the
+                # column on an insert, and relying on it here failed with a
+                # not-null violation rather than quietly writing the wrong
+                # tenant — which is the better of the two ways to be wrong.
+                self._session.add(
+                    Wallet(
+                        workspace_id=workspace.id,
+                        currency=currency,
+                        balance=Decimal("0.00"),
+                        rate_per_minute=metered_rate,
+                    )
+                )
+                await self._session.flush()
         finally:
             # Restored, not left pointing here. Provisioning is a step inside
             # somebody else's request as often as it is the whole job, and

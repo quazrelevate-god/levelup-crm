@@ -1,7 +1,9 @@
 """Invitations and password resets (M11).
 
-The workspace model is invite-only, so this is **the** account-creation path —
-there is no registration endpoint and no other way in. Until M11 it was a dead
+The workspace model is invite-only by default, so this is the account-creation
+path for everyone a deployment did not sign up themselves — self-serve signup
+(docs/29, off unless enabled) mints its token through this same service. Until
+M11 it was a dead
 end: `invite_member` created an account with an unguessable password and sent
 nothing, and the password reset its docstring promised did not exist.
 

@@ -17,6 +17,7 @@ import { CallsPage } from '@/routes/CallsPage'
 import { LeadsPage } from '@/routes/LeadsPage'
 import { ForgotPasswordPage } from '@/routes/ForgotPasswordPage'
 import { LoginPage } from '@/routes/LoginPage'
+import { SignupPage } from '@/routes/SignupPage'
 import { SetPasswordPage } from '@/routes/SetPasswordPage'
 import { MembersPage } from '@/routes/MembersPage'
 import { AssignmentSettingsPage } from '@/routes/AssignmentSettingsPage'
@@ -54,6 +55,9 @@ export const router = createBrowserRouter([
   // Unauthenticated by design — this is where every account begins.
   { path: '/set-password', element: <SetPasswordPage /> },
   { path: '/forgot-password', element: <ForgotPasswordPage /> },
+  // Self-serve signup (docs/29). Redirects to /login unless the build was
+  // given VITE_SIGNUP_ENABLED; the API's own flag is the boundary.
+  { path: '/signup', element: <SignupPage /> },
   {
     // The operator console (docs/19): above every company, operator only.
     path: '/operator',
