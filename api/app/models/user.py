@@ -15,7 +15,17 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, Text, func, text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    SmallInteger,
+    String,
+    Text,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import CITEXT, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -138,3 +148,57 @@ class PasswordResetToken(Base):
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (Index("ix_password_reset_active", "user_id", "expires_at"),)
+
+
+class SignupVerification(Base, TimestampMixin):
+    """A signup waiting on its emailed code (docs/29).
+
+    Self-serve signup takes a password on the form and proves the address with
+    a one-time code, so between the two steps there is a person who has chosen
+    a password but has not yet shown they can read mail sent to the address
+    they typed. This row is that in-between state, and it is deliberately not
+    a `User`: an unverified account in `users` would be a real account — it
+    could be invited, listed, counted against a seat limit, and it would let
+    anybody reserve an address they do not own simply by typing it.
+
+    **The password is already hashed here.** It is argon2, the same hash that
+    will become `User.password_hash` on verification, so the plaintext exists
+    only for the length of the request that carried it. Nothing in this table
+    is reversible.
+
+    **The code is stored as a SHA-256**, exactly as reset tokens and refresh
+    tokens are. Six digits is a small space — a readable column plus a database
+    dump would be every pending signup in the deployment.
+
+    One row per address, which is what makes "send me the code again" need no
+    endpoint of its own: signing up a second time replaces the row, invalidates
+    the previous code, and resets the attempt count.
+    """
+
+    __tablename__ = "signup_verifications"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        server_default=func.gen_random_uuid(),
+    )
+    #: CITEXT, so a second signup as Alice@ replaces the row made by alice@
+    #: rather than sitting beside it with a code of its own.
+    email: Mapped[str] = mapped_column(CITEXT, nullable=False, unique=True)
+    full_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    #: What the workspace will be called. Held rather than created, because a
+    #: workspace that exists before anyone proved the address is a workspace
+    #: a stranger can squat with a name they do not own.
+    workspace_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    code_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    #: Six digits is a million guesses, which is nothing. Attempts are counted
+    #: on the row rather than only in the rate limiter, so the budget survives
+    #: a guesser who changes address and cannot be lifted by waiting.
+    attempts: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default=text("0"))
+    #: Set when the account is created. The row is kept so a replayed code is
+    #: distinguishable from one that never existed.
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (Index("ix_signup_verifications_expiry", "expires_at"),)

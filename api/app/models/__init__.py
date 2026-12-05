@@ -72,7 +72,7 @@ from app.models.notification import Notification
 from app.models.operator import OperatorAction
 from app.models.permission import TemplateFieldGrant, TemplateLeadView
 from app.models.pipeline import CallDisposition, LostReason, Stage
-from app.models.user import PasswordResetToken, RefreshToken, User
+from app.models.user import PasswordResetToken, RefreshToken, SignupVerification, User
 from app.models.view import SavedFilter, TableLayout
 from app.models.voice import VoiceCallContext, VoiceCallExecution, VoiceScheduledCall
 from app.models.voice_mapping import VoiceExtractionMapping
@@ -141,6 +141,7 @@ __all__ = [
     "SavedFilterVisibility",
     "ScheduledReport",
     "ScheduledReportFormat",
+    "SignupVerification",
     "Stage",
     "StageKind",
     "SystemActionKind",

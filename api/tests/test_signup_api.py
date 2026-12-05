@@ -1,19 +1,23 @@
 """Self-serve signup (docs/29).
 
 This endpoint reverses the product's invite-only posture, so most of what is
-asserted here is a boundary rather than a behaviour. Three of them would each
-be a different kind of incident:
+asserted here is a boundary rather than a behaviour. Four of them would each be
+a different kind of incident:
 
 - **A signup must never reach an existing workspace.** It provisions a new one
-  and nothing else. The schema refuses a body naming a tenant rather than
+  and nothing else. Both schemas refuse a body naming a tenant rather than
   ignoring it, because a field quietly dropped is a field somebody wires up.
 - **A fresh workspace must be metered.** `ensure_can_call` returns early when
   there is no wallet — "unmetered workspaces are never refused" — and AI calls
   run on the deployment's single shared Bolna key. Unmetered self-signup is a
   stranger spending the operator's call credits. That is a funding bug, and no
   isolation test would have caught it.
-- **The response must not say whether an address has an account.** Identical
-  in every case, like `password-reset/request`.
+- **Nothing exists until the code comes back.** The password is chosen on the
+  form, so between the two steps there is a person who has typed a password
+  and has not yet shown they can read mail at the address. No user, no
+  workspace, and no way to sign in, until they have.
+- **Neither response says whether an address has an account.** Identical in
+  every case, like `password-reset/request`.
 
 The flag is checked at the endpoint, not in the UI: a missing signup page stops
 nobody from posting the route.
@@ -21,6 +25,7 @@ nobody from posting the route.
 
 from __future__ import annotations
 
+import datetime as dt
 from decimal import Decimal
 
 import pytest
@@ -31,17 +36,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from tests.factories import build_workspace
 
 from app.auth.passwords import PasswordHasherService
-from app.models import Membership, PasswordResetToken, User
+from app.auth.rate_limit import SIGNUP_VERIFY_EMAIL_BUDGET, SIGNUP_VERIFY_IP_BUDGET
+from app.models import Membership, User
 from app.models.billing import Wallet
+from app.models.user import SignupVerification
 from app.models.workspace import PermissionTemplate, Workspace
-from app.services.credentials import SIGNUP_TTL, TokenPurpose
+from app.services.email import RecordingEmailSender
+from app.services.provisioning import ROOT_TEMPLATE_NAME
+from app.services.signup import MAX_ATTEMPTS
 
 pytestmark = pytest.mark.integration
 
+_PASSWORD = "a-perfectly-fine-passphrase"
 _BODY = {
     "email": "founder@newco.example.com",
     "full_name": "A Founder",
     "workspace_name": "NewCo",
+    "password": _PASSWORD,
 }
 
 
@@ -53,10 +64,8 @@ def hasher(wired_app: FastAPI) -> PasswordHasherService:
 
 
 @pytest.fixture
-def mailbox(wired_app: FastAPI) -> object:
+def mailbox(wired_app: FastAPI) -> RecordingEmailSender:
     """A recording sender, so no test can reach a real address."""
-    from app.services.email import RecordingEmailSender
-
     sender = RecordingEmailSender()
     wired_app.state.email_sender = sender
     return sender
@@ -72,6 +81,32 @@ def signup_on(wired_app: FastAPI) -> FastAPI:
 async def _workspace_named(session: AsyncSession, name: str) -> Workspace | None:
     rows = await session.execute(select(Workspace).where(Workspace.name == name).limit(1))
     return rows.scalar_one_or_none()
+
+
+async def _user(session: AsyncSession, email: str) -> User | None:
+    rows = await session.execute(select(User).where(User.email == email))
+    return rows.scalar_one_or_none()
+
+
+async def _pending(session: AsyncSession, email: str) -> SignupVerification | None:
+    rows = await session.execute(
+        select(SignupVerification).where(SignupVerification.email == email)
+    )
+    return rows.scalar_one_or_none()
+
+
+def _code_from(mailbox: RecordingEmailSender) -> str:
+    """The six digits out of the only mail that was sent.
+
+    Read from the body rather than the database, because what the person can
+    actually type is the only thing that counts — a code stored correctly and
+    mailed wrongly is still a signup nobody can finish.
+    """
+    sent = mailbox.sent
+    assert len(sent) == 1, sent
+    digits = [word for word in sent[0].body.split() if word.isdigit() and len(word) == 6]
+    assert len(digits) == 1, sent[0].body
+    return digits[0]
 
 
 # --- the flag ----------------------------------------------------------------
@@ -91,350 +126,474 @@ async def test_signup_is_absent_unless_the_deployment_opts_in(api: AsyncClient) 
     assert "sign up" not in detail["message"].casefold()
 
 
+async def test_the_second_step_is_gated_too(api: AsyncClient) -> None:
+    """A deployment that turns self-serve off should not finish a signup that
+    was already in flight."""
+    response = await api.post(
+        "/api/v1/auth/signup/verify",
+        json={"email": _BODY["email"], "code": "123456"},
+    )
+    assert response.status_code == 404, response.text
+
+
 async def test_the_flag_gates_the_endpoint_not_the_page(
     api: AsyncClient, db_session: AsyncSession
 ) -> None:
     """With signup off, posting the route directly still creates nothing."""
     await api.post("/api/v1/auth/signup", json=_BODY)
-
-    assert await _workspace_named(db_session, "NewCo") is None
-    found = await db_session.execute(select(User).where(User.email == _BODY["email"]))
-    assert found.scalar_one_or_none() is None
+    assert await _pending(db_session, _BODY["email"]) is None
+    assert await _user(db_session, _BODY["email"]) is None
 
 
-# --- what a signup creates ---------------------------------------------------
+# --- nothing exists until the code comes back --------------------------------
 
 
-async def test_a_signup_creates_a_workspace_owned_by_the_signer(
-    api: AsyncClient, signup_on: FastAPI, db_session: AsyncSession, mailbox: object
+async def test_the_first_step_creates_no_account_and_no_workspace(
+    api: AsyncClient, db_session: AsyncSession, signup_on: FastAPI, mailbox: RecordingEmailSender
 ) -> None:
+    """The whole point of two steps.
+
+    A user row here would be a real account — invitable, listable, countable
+    against a seat limit — created by somebody who has not yet shown they can
+    read mail at the address they typed.
+    """
     response = await api.post("/api/v1/auth/signup", json=_BODY)
     assert response.status_code == 202, response.text
 
-    user = (await db_session.execute(select(User).where(User.email == _BODY["email"]))).scalar_one()
+    assert await _user(db_session, _BODY["email"]) is None
+    assert await _workspace_named(db_session, "NewCo") is None
+    assert await _pending(db_session, _BODY["email"]) is not None
+
+
+async def test_the_chosen_password_cannot_be_used_before_confirming(
+    api: AsyncClient, signup_on: FastAPI, mailbox: RecordingEmailSender
+) -> None:
+    """The password is real, but the account is not yet."""
+    await api.post("/api/v1/auth/signup", json=_BODY)
+
+    response = await api.post(
+        "/api/v1/auth/login",
+        json={"email": _BODY["email"], "password": _PASSWORD},
+    )
+    assert response.status_code == 401, response.text
+
+
+async def test_the_pending_row_holds_no_readable_secret(
+    api: AsyncClient, db_session: AsyncSession, signup_on: FastAPI, mailbox: RecordingEmailSender
+) -> None:
+    """Neither the password nor the code is recoverable from the table.
+
+    Six digits is a small space, so a readable code column plus one database
+    dump would be every pending signup in the deployment.
+    """
+    await api.post("/api/v1/auth/signup", json=_BODY)
+    pending = await _pending(db_session, _BODY["email"])
+    assert pending is not None
+
+    assert _PASSWORD not in pending.password_hash
+    assert pending.password_hash.startswith("$argon2")
+
+    code = _code_from(mailbox)
+    assert code not in pending.code_hash
+    assert len(pending.code_hash) == 64  # sha256 hex, as the token tables use
+
+
+# --- confirming --------------------------------------------------------------
+
+
+async def test_the_code_creates_the_account_and_a_workspace_it_owns(
+    api: AsyncClient, db_session: AsyncSession, signup_on: FastAPI, mailbox: RecordingEmailSender
+) -> None:
+    await api.post("/api/v1/auth/signup", json=_BODY)
+    code = _code_from(mailbox)
+
+    response = await api.post(
+        "/api/v1/auth/signup/verify", json={"email": _BODY["email"], "code": code}
+    )
+    assert response.status_code == 201, response.text
+
+    user = await _user(db_session, _BODY["email"])
+    assert user is not None
     assert user.full_name == "A Founder"
 
     workspace = await _workspace_named(db_session, "NewCo")
     assert workspace is not None
 
-    membership = (
-        await db_session.execute(
-            select(Membership).where(
-                Membership.user_id == user.id, Membership.workspace_id == workspace.id
-            )
-        )
-    ).scalar_one()
-    assert membership.has_license is True
+    rows = await db_session.execute(select(Membership).where(Membership.user_id == user.id))
+    membership = rows.scalar_one()
+    assert membership.workspace_id == workspace.id
 
-    template = (
-        await db_session.execute(
-            select(PermissionTemplate).where(PermissionTemplate.id == membership.template_id)
-        )
-    ).scalar_one()
-    # Root, for the same reason bootstrap gives it: a workspace whose only
-    # administrator can be locked out by an editable template is a support
-    # ticket waiting to happen.
-    assert template.name == "Root"
+    # The owner gets Root, not whatever template happened to be created first.
+    template = await db_session.get(PermissionTemplate, membership.template_id)
+    assert template is not None
+    assert template.name == ROOT_TEMPLATE_NAME
 
 
-async def test_the_signer_cannot_log_in_until_the_mailbox_proves_itself(
-    api: AsyncClient, signup_on: FastAPI, mailbox: object
+async def test_the_password_from_the_form_is_the_one_that_signs_in(
+    api: AsyncClient, signup_on: FastAPI, mailbox: RecordingEmailSender
 ) -> None:
-    """The account exists, but its password is random and undisclosed.
+    """The point of taking it on the form: no second step to choose one."""
+    await api.post("/api/v1/auth/signup", json=_BODY)
+    code = _code_from(mailbox)
+    await api.post("/api/v1/auth/signup/verify", json={"email": _BODY["email"], "code": code})
 
-    This is what makes an unverified signup harmless: somebody can type an
-    address they do not own, and still hold nothing.
+    response = await api.post(
+        "/api/v1/auth/login",
+        json={"email": _BODY["email"], "password": _PASSWORD},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["user"]["email"] == _BODY["email"]
+
+
+async def test_a_new_workspace_is_metered(
+    api: AsyncClient, db_session: AsyncSession, signup_on: FastAPI, mailbox: RecordingEmailSender
+) -> None:
+    """Zero balance, non-zero rate — the funding boundary.
+
+    The rate is asserted as "above zero" rather than as a number, so repricing
+    does not break this and setting it to zero does. A zero-rate wallet is
+    documented as a free plan, which makes it as unmetered as no wallet.
     """
     await api.post("/api/v1/auth/signup", json=_BODY)
-
-    attempt = await api.post(
-        "/api/v1/auth/login",
-        json={"email": _BODY["email"], "password": "whatever-they-guessed"},
-    )
-    assert attempt.status_code == 401, attempt.text
-
-
-async def test_the_emailed_link_lets_the_signer_set_a_password_and_sign_in(
-    api: AsyncClient, signup_on: FastAPI, db_session: AsyncSession, mailbox: object
-) -> None:
-    """End to end, through the same `/set-password` path an invite uses."""
-    await api.post("/api/v1/auth/signup", json=_BODY)
-
-    sent = getattr(mailbox, "sent", [])
-    assert len(sent) == 1, f"expected one mail, got {len(sent)}"
-    assert _BODY["email"] in sent[0].to
-
-    token = sent[0].body.split("token=")[1].split()[0].strip()
-    confirmed = await api.post(
-        "/api/v1/auth/password-reset/confirm",
-        json={"token": token, "new_password": "a-long-enough-password"},
-    )
-    assert confirmed.status_code == 200, confirmed.text
-
-    signed_in = await api.post(
-        "/api/v1/auth/login",
-        json={"email": _BODY["email"], "password": "a-long-enough-password"},
-    )
-    assert signed_in.status_code == 200, signed_in.text
-
-
-async def test_the_signup_token_is_its_own_purpose_with_its_own_ttl(
-    api: AsyncClient, signup_on: FastAPI, db_session: AsyncSession, mailbox: object
-) -> None:
-    """SIGNUP rather than INVITE: an invite says a colleague vouched for this
-    address, a signup says only that somebody typed it."""
-    await api.post("/api/v1/auth/signup", json=_BODY)
-
-    user = (await db_session.execute(select(User).where(User.email == _BODY["email"]))).scalar_one()
-    token = (
-        await db_session.execute(
-            select(PasswordResetToken).where(PasswordResetToken.user_id == user.id)
-        )
-    ).scalar_one()
-
-    assert token.purpose == TokenPurpose.SIGNUP
-    lifetime = token.expires_at - token.issued_at
-    # Within a minute of 24h, rather than exact: the row is written a moment
-    # after the TTL is computed.
-    assert abs(lifetime - SIGNUP_TTL).total_seconds() < 60
-
-
-# --- the funding boundary ----------------------------------------------------
-
-
-async def test_a_signed_up_workspace_is_metered_at_a_non_zero_rate(
-    api: AsyncClient, signup_on: FastAPI, db_session: AsyncSession, mailbox: object
-) -> None:
-    """The security property, not a billing nicety.
-
-    A zero balance only refuses a call when a minute costs something. A wallet
-    at rate zero is as unmetered as no wallet at all, and unmetered means
-    dialling on the deployment's shared Bolna key for free.
-    """
-    await api.post("/api/v1/auth/signup", json=_BODY)
+    code = _code_from(mailbox)
+    await api.post("/api/v1/auth/signup/verify", json={"email": _BODY["email"], "code": code})
 
     workspace = await _workspace_named(db_session, "NewCo")
     assert workspace is not None
-
-    wallet = (
-        await db_session.execute(select(Wallet).where(Wallet.workspace_id == workspace.id))
-    ).scalar_one()
-
+    rows = await db_session.execute(select(Wallet).where(Wallet.workspace_id == workspace.id))
+    wallet = rows.scalar_one()
     assert wallet.balance == Decimal("0.00")
-    assert wallet.rate_per_minute > 0, "an unmetered signup spends the operator's credits"
+    assert wallet.rate_per_minute > Decimal("0")
 
 
-async def test_provisioning_still_defaults_to_unmetered_for_everybody_else(
+async def test_provisioning_is_still_unmetered_for_everybody_else(
     db_session: AsyncSession, hasher: PasswordHasherService
 ) -> None:
-    """The wallet is signup's doing, not a change to every caller.
+    """`metered_rate` defaults to None, so no existing caller changed.
 
-    An operator provisioning a customer decides the plan afterwards; starting
-    them refused would be wrong, and silently metering existing deployments
-    would stop calls that work today.
+    An operator setting up a customer decides the plan afterwards, and
+    silently metering existing deployments would start refusing calls that
+    work today.
     """
     fixture = await build_workspace(
-        db_session, hasher, name="Invited Co", owner_email="invited@example.com"
+        db_session, hasher, name="Unmetered Co", owner_email="owner@unmetered.example.com"
     )
-    wallets = await db_session.execute(
-        select(func.count()).select_from(Wallet).where(Wallet.workspace_id == fixture.workspace.id)
+    rows = await db_session.execute(
+        select(Wallet).where(Wallet.workspace_id == fixture.workspace.id)
     )
-    assert int(wallets.scalar_one()) == 0
+    assert rows.scalar_one_or_none() is None
 
 
-# --- the tenancy boundary ----------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "smuggled",
-    [
-        {"workspace_id": "00000000-0000-4000-8000-000000000001"},
-        {"workspace_slug": "someone-else"},
-        {"invite_code": "abc123"},
-        {"template_id": "00000000-0000-4000-8000-000000000002"},
-    ],
-)
-async def test_a_body_naming_an_existing_tenant_is_refused_not_ignored(
-    api: AsyncClient, signup_on: FastAPI, mailbox: object, smuggled: dict[str, str]
+async def test_a_code_works_once(
+    api: AsyncClient, signup_on: FastAPI, mailbox: RecordingEmailSender
 ) -> None:
-    """422, because `extra="forbid"`.
+    await api.post("/api/v1/auth/signup", json=_BODY)
+    code = _code_from(mailbox)
+    body = {"email": _BODY["email"], "code": code}
 
-    Ignoring these would be safe today and unsafe the first time somebody
-    wires one up. Refusing them means signup can never grow a way into
-    somebody else's workspace by accident.
+    assert (await api.post("/api/v1/auth/signup/verify", json=body)).status_code == 201
+    replay = await api.post("/api/v1/auth/signup/verify", json=body)
+    assert replay.status_code == 400, replay.text
+
+
+# --- guessing ----------------------------------------------------------------
+
+
+async def test_a_wrong_code_is_refused_and_counted(
+    api: AsyncClient, db_session: AsyncSession, signup_on: FastAPI, mailbox: RecordingEmailSender
+) -> None:
+    """Counted on the row, not only in the rate limiter.
+
+    A budget in Redis is one a guesser clears by waiting; this one belongs to
+    the signup and only a fresh signup resets it.
     """
-    response = await api.post("/api/v1/auth/signup", json={**_BODY, **smuggled})
+    await api.post("/api/v1/auth/signup", json=_BODY)
+    code = _code_from(mailbox)
+    wrong = "000000" if code != "000000" else "111111"
+
+    response = await api.post(
+        "/api/v1/auth/signup/verify", json={"email": _BODY["email"], "code": wrong}
+    )
+    assert response.status_code == 400, response.text
+
+    pending = await _pending(db_session, _BODY["email"])
+    assert pending is not None
+    assert pending.attempts == 1
+
+
+def test_the_rate_limiter_leaves_room_for_the_row_to_refuse() -> None:
+    """The invariant that makes `attempts` reachable at all.
+
+    Set the Redis budgets equal to `MAX_ATTEMPTS` and the limiter answers 429
+    on the very attempt the row was about to refuse — the documented
+    kill-the-signup behaviour would then never happen, and a guesser would get
+    a fresh five every window instead of being stopped for good. This caught
+    exactly that: both budgets were the signup limit, 5.
+    """
+    assert SIGNUP_VERIFY_EMAIL_BUDGET > MAX_ATTEMPTS
+    assert SIGNUP_VERIFY_IP_BUDGET > SIGNUP_VERIFY_EMAIL_BUDGET
+
+
+async def test_the_right_code_stops_working_after_too_many_wrong_ones(
+    api: AsyncClient, signup_on: FastAPI, mailbox: RecordingEmailSender
+) -> None:
+    """Six digits is a million guesses, which is nothing without a cap."""
+    await api.post("/api/v1/auth/signup", json=_BODY)
+    code = _code_from(mailbox)
+    wrong = "000000" if code != "000000" else "111111"
+
+    for _ in range(MAX_ATTEMPTS):
+        await api.post("/api/v1/auth/signup/verify", json={"email": _BODY["email"], "code": wrong})
+
+    response = await api.post(
+        "/api/v1/auth/signup/verify", json={"email": _BODY["email"], "code": code}
+    )
+    assert response.status_code == 400, response.text
+
+
+@pytest.mark.parametrize("code", ["12345", "1234567", "abcdef", "12 345", ""])
+async def test_a_malformed_code_never_reaches_the_counter(
+    api: AsyncClient,
+    db_session: AsyncSession,
+    signup_on: FastAPI,
+    mailbox: RecordingEmailSender,
+    code: str,
+) -> None:
+    """422 on the shape, so a client bug cannot burn a real signup's tries."""
+    await api.post("/api/v1/auth/signup", json=_BODY)
+
+    response = await api.post(
+        "/api/v1/auth/signup/verify", json={"email": _BODY["email"], "code": code}
+    )
+    assert response.status_code == 422, response.text
+
+    pending = await _pending(db_session, _BODY["email"])
+    assert pending is not None
+    assert pending.attempts == 0
+
+
+async def test_an_expired_code_is_refused(
+    api: AsyncClient, db_session: AsyncSession, signup_on: FastAPI, mailbox: RecordingEmailSender
+) -> None:
+    await api.post("/api/v1/auth/signup", json=_BODY)
+    code = _code_from(mailbox)
+
+    pending = await _pending(db_session, _BODY["email"])
+    assert pending is not None
+    pending.expires_at = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=1)
+    await db_session.commit()
+
+    response = await api.post(
+        "/api/v1/auth/signup/verify", json={"email": _BODY["email"], "code": code}
+    )
+    assert response.status_code == 400, response.text
+
+
+# --- signing up again --------------------------------------------------------
+
+
+async def test_signing_up_again_replaces_the_code(
+    api: AsyncClient, signup_on: FastAPI, mailbox: RecordingEmailSender
+) -> None:
+    """Which is why "send it again" needs no endpoint of its own — and why
+    there is never a second live code for one address."""
+    await api.post("/api/v1/auth/signup", json=_BODY)
+    first = _code_from(mailbox)
+
+    sent = mailbox.sent
+    sent.clear()
+    await api.post("/api/v1/auth/signup", json=_BODY)
+    second = _code_from(mailbox)
+    assert second != first
+
+    stale = await api.post(
+        "/api/v1/auth/signup/verify", json={"email": _BODY["email"], "code": first}
+    )
+    assert stale.status_code == 400, stale.text
+
+    fresh = await api.post(
+        "/api/v1/auth/signup/verify", json={"email": _BODY["email"], "code": second}
+    )
+    assert fresh.status_code == 201, fresh.text
+
+
+async def test_signing_up_again_clears_the_attempt_count(
+    api: AsyncClient, db_session: AsyncSession, signup_on: FastAPI, mailbox: RecordingEmailSender
+) -> None:
+    """Otherwise a mistyped code would lock somebody out of their own address
+    with no way back."""
+    await api.post("/api/v1/auth/signup", json=_BODY)
+    await api.post("/api/v1/auth/signup/verify", json={"email": _BODY["email"], "code": "000000"})
+
+    mailbox.sent.clear()
+    await api.post("/api/v1/auth/signup", json=_BODY)
+
+    pending = await _pending(db_session, _BODY["email"])
+    assert pending is not None
+    assert pending.attempts == 0
+
+
+# --- the address says nothing ------------------------------------------------
+
+
+async def test_an_address_with_an_account_answers_identically(
+    api: AsyncClient,
+    db_session: AsyncSession,
+    signup_on: FastAPI,
+    mailbox: RecordingEmailSender,
+    hasher: PasswordHasherService,
+) -> None:
+    """Same status, same body, as `password-reset/request`.
+
+    Anything else turns signup into a membership oracle: a prober works
+    through a list of addresses and learns which ones are customers.
+    """
+    db_session.add(
+        User(email=_BODY["email"], full_name="Already Here", password_hash=hasher.hash("x" * 20))
+    )
+    await db_session.commit()
+
+    response = await api.post("/api/v1/auth/signup", json=_BODY)
+    assert response.status_code == 202, response.text
+    assert response.json()["message"] == "Check your email for the six-digit code."
+
+
+async def test_an_address_with_an_account_gets_no_pending_row_and_no_code(
+    api: AsyncClient,
+    db_session: AsyncSession,
+    signup_on: FastAPI,
+    mailbox: RecordingEmailSender,
+    hasher: PasswordHasherService,
+) -> None:
+    """The mail that does go is to the person who owns the address, telling
+    them somebody tried — which is theirs to know. It carries no code."""
+    db_session.add(
+        User(email=_BODY["email"], full_name="Already Here", password_hash=hasher.hash("x" * 20))
+    )
+    await db_session.commit()
+
+    await api.post("/api/v1/auth/signup", json=_BODY)
+
+    assert await _pending(db_session, _BODY["email"]) is None
+    sent = mailbox.sent
+    assert len(sent) == 1
+    assert not any(w.isdigit() and len(w) == 6 for w in sent[0].body.split())
+
+
+async def test_an_existing_password_is_not_replaced(
+    api: AsyncClient,
+    db_session: AsyncSession,
+    signup_on: FastAPI,
+    mailbox: RecordingEmailSender,
+    hasher: PasswordHasherService,
+) -> None:
+    """Signing up over somebody's address must not touch their account."""
+    original = hasher.hash("their-own-real-password")
+    db_session.add(User(email=_BODY["email"], full_name="Already Here", password_hash=original))
+    await db_session.commit()
+
+    await api.post("/api/v1/auth/signup", json=_BODY)
+
+    user = await _user(db_session, _BODY["email"])
+    assert user is not None
+    assert user.password_hash == original
+
+
+# --- never another tenant ----------------------------------------------------
+
+
+@pytest.mark.parametrize("extra", ["workspace_id", "workspace_slug", "invite_code", "template_id"])
+async def test_a_body_naming_a_tenant_is_refused_not_ignored(
+    api: AsyncClient, signup_on: FastAPI, mailbox: RecordingEmailSender, extra: str
+) -> None:
+    """Ignoring it is safe today and unsafe the first time somebody wires it
+    up. Both steps forbid extras, because the second is where the account is
+    actually created."""
+    response = await api.post(
+        "/api/v1/auth/signup", json={**_BODY, extra: "00000000-0000-0000-0000-000000000000"}
+    )
     assert response.status_code == 422, response.text
 
 
-async def test_a_signup_never_joins_an_existing_workspace_of_the_same_name(
-    api: AsyncClient,
-    signup_on: FastAPI,
-    db_session: AsyncSession,
-    hasher: PasswordHasherService,
-    mailbox: object,
+async def test_the_verify_step_also_refuses_extras(
+    api: AsyncClient, signup_on: FastAPI, mailbox: RecordingEmailSender
 ) -> None:
-    """Naming an existing workspace gets you a new one, not theirs."""
-    existing = await build_workspace(
-        db_session, hasher, name="Shared Name", owner_email="incumbent@example.com"
-    )
+    await api.post("/api/v1/auth/signup", json=_BODY)
+    code = _code_from(mailbox)
 
     response = await api.post(
-        "/api/v1/auth/signup",
-        json={**_BODY, "workspace_name": "Shared Name"},
+        "/api/v1/auth/signup/verify",
+        json={"email": _BODY["email"], "code": code, "workspace_id": "x"},
     )
-    assert response.status_code == 202, response.text
-
-    user = (await db_session.execute(select(User).where(User.email == _BODY["email"]))).scalar_one()
-    memberships = (
-        (await db_session.execute(select(Membership).where(Membership.user_id == user.id)))
-        .scalars()
-        .all()
-    )
-
-    assert len(memberships) == 1
-    assert memberships[0].workspace_id != existing.workspace.id, "signup joined another tenant"
+    assert response.status_code == 422, response.text
 
 
-async def test_two_workspaces_may_share_a_name_and_not_a_slug(
-    api: AsyncClient, signup_on: FastAPI, db_session: AsyncSession, mailbox: object
-) -> None:
-    await api.post("/api/v1/auth/signup", json=_BODY)
-    await api.post(
-        "/api/v1/auth/signup",
-        json={**_BODY, "email": "second@newco.example.com"},
-    )
-
-    rows = await db_session.execute(select(Workspace).where(Workspace.name == "NewCo"))
-    workspaces = list(rows.scalars().all())
-    assert len(workspaces) == 2
-    assert len({w.slug for w in workspaces}) == 2
-
-
-# --- what the response gives away --------------------------------------------
-
-
-async def test_an_address_that_already_has_an_account_answers_identically(
+async def test_signup_never_joins_an_existing_workspace(
     api: AsyncClient,
-    signup_on: FastAPI,
     db_session: AsyncSession,
+    signup_on: FastAPI,
+    mailbox: RecordingEmailSender,
     hasher: PasswordHasherService,
-    mailbox: object,
 ) -> None:
-    """Otherwise signup is an oracle for "is this person a customer"."""
-    await build_workspace(db_session, hasher, name="Incumbent Co", owner_email="taken@example.com")
+    """Naming an existing workspace gets you a new one, not theirs."""
+    incumbent = await build_workspace(
+        db_session, hasher, name="NewCo", owner_email="incumbent@newco.example.com"
+    )
 
-    fresh = await api.post("/api/v1/auth/signup", json=_BODY)
-    taken = await api.post("/api/v1/auth/signup", json={**_BODY, "email": "taken@example.com"})
+    await api.post("/api/v1/auth/signup", json=_BODY)
+    code = _code_from(mailbox)
+    await api.post("/api/v1/auth/signup/verify", json={"email": _BODY["email"], "code": code})
 
-    assert fresh.status_code == taken.status_code == 202
-    assert fresh.json() == taken.json(), "the body distinguishes a known address"
+    user = await _user(db_session, _BODY["email"])
+    assert user is not None
+    rows = await db_session.execute(select(Membership).where(Membership.user_id == user.id))
+    membership = rows.scalar_one()
+    assert membership.workspace_id != incumbent.workspace.id
+
+    count = await db_session.execute(
+        select(func.count()).select_from(Workspace).where(Workspace.name == "NewCo")
+    )
+    assert count.scalar_one() == 2
 
 
-async def test_an_existing_account_gets_no_workspace_and_no_mail(
+async def test_two_workspaces_may_share_a_name_but_not_a_slug(
     api: AsyncClient,
-    signup_on: FastAPI,
     db_session: AsyncSession,
+    signup_on: FastAPI,
+    mailbox: RecordingEmailSender,
     hasher: PasswordHasherService,
-    mailbox: object,
 ) -> None:
-    """A verified account is left alone.
-
-    Re-issuing a link here would let anybody who knows a colleague's address
-    mail them a password link on demand.
-    """
-    await build_workspace(db_session, hasher, name="Incumbent Co", owner_email="taken@example.com")
-
-    await api.post("/api/v1/auth/signup", json={**_BODY, "email": "taken@example.com"})
-
-    assert await _workspace_named(db_session, "NewCo") is None
-    assert getattr(mailbox, "sent", []) == []
-
-
-async def test_signing_up_twice_unverified_resends_rather_than_failing(
-    api: AsyncClient, signup_on: FastAPI, db_session: AsyncSession, mailbox: object
-) -> None:
-    """The anti-squatting property.
-
-    Somebody can type an address they do not own. The rightful owner must
-    still be able to sign up and receive the link — so a second signup for an
-    unclaimed account re-sends, and does not build a second workspace.
-    """
-    await api.post("/api/v1/auth/signup", json=_BODY)
-    again = await api.post("/api/v1/auth/signup", json=_BODY)
-    assert again.status_code == 202, again.text
-
-    assert len(getattr(mailbox, "sent", [])) == 2
-    rows = await db_session.execute(select(Workspace).where(Workspace.name == "NewCo"))
-    assert len(list(rows.scalars().all())) == 1
-
-
-async def test_the_older_link_stops_working_once_a_new_one_is_sent(
-    api: AsyncClient, signup_on: FastAPI, mailbox: object
-) -> None:
-    """Two live tokens mean two chances for a stale email to still work."""
-    await api.post("/api/v1/auth/signup", json=_BODY)
-    await api.post("/api/v1/auth/signup", json=_BODY)
-
-    sent = getattr(mailbox, "sent", [])
-    first = sent[0].body.split("token=")[1].split()[0].strip()
-
-    spent = await api.post(
-        "/api/v1/auth/password-reset/confirm",
-        json={"token": first, "new_password": "a-long-enough-password"},
+    await build_workspace(
+        db_session, hasher, name="NewCo", owner_email="incumbent@newco.example.com"
     )
-    assert spent.status_code == 400, spent.text
 
-
-# --- cost control ------------------------------------------------------------
-
-
-async def test_signups_from_one_address_are_budgeted(
-    api: AsyncClient, signup_on: FastAPI, mailbox: object
-) -> None:
-    """Each signup provisions a whole workspace, so the budget is low.
-
-    By IP only: every signup presents a different address, so an email
-    counter would read 1 forever while one host created a thousand tenants.
-    """
-    limit = signup_on.state.settings.signup_rate_limit_ip_attempts
-    for index in range(limit):
-        response = await api.post(
-            "/api/v1/auth/signup",
-            json={**_BODY, "email": f"founder{index}@newco.example.com"},
-        )
-        assert response.status_code == 202, response.text
-
-    blocked = await api.post(
-        "/api/v1/auth/signup",
-        json={**_BODY, "email": "one-too-many@newco.example.com"},
-    )
-    assert blocked.status_code == 429, blocked.text
-    assert blocked.headers.get("Retry-After")
-
-
-# --- what the new workspace knows --------------------------------------------
-
-
-async def test_a_signed_up_workspace_learns_no_customer_vocabulary(
-    api: AsyncClient, signup_on: FastAPI, db_session: AsyncSession, mailbox: object
-) -> None:
-    """CLAUDE.md's first trap, asserted on the self-serve path too.
-
-    A new workspace gets the product's neutral defaults and nothing from any
-    customer's business — the provisioner has no vocabulary to give, and this
-    keeps it that way as signup grows.
-    """
     await api.post("/api/v1/auth/signup", json=_BODY)
+    code = _code_from(mailbox)
+    await api.post("/api/v1/auth/signup/verify", json={"email": _BODY["email"], "code": code})
+
+    rows = await db_session.execute(select(Workspace.slug).where(Workspace.name == "NewCo"))
+    slugs = [row[0] for row in rows.all()]
+    assert len(slugs) == len(set(slugs)) == 2
+
+
+# --- the product has no vocabulary of its own --------------------------------
+
+
+async def test_a_new_workspace_carries_no_industry_vocabulary(
+    api: AsyncClient, db_session: AsyncSession, signup_on: FastAPI, mailbox: RecordingEmailSender
+) -> None:
+    """CLAUDE.md's first trap. The demo seed is a fixture, not a default, and
+    nothing it invented may reach a real workspace."""
+    await api.post("/api/v1/auth/signup", json=_BODY)
+    code = _code_from(mailbox)
+    await api.post("/api/v1/auth/signup/verify", json={"email": _BODY["email"], "code": code})
+
     workspace = await _workspace_named(db_session, "NewCo")
     assert workspace is not None
 
-    templates = await db_session.execute(
+    rows = await db_session.execute(
         select(PermissionTemplate.name).where(PermissionTemplate.workspace_id == workspace.id)
     )
-    names = {name for (name,) in templates.all()}
-    assert "Root" in names
-
-    forbidden = {"course", "student", "application", "admission", "enquiry"}
-    for name in names:
-        assert not (forbidden & set(name.casefold().split())), f"{name} names a business concept"
+    names = " ".join(row[0] for row in rows.all()).casefold()
+    for invented in ("forge", "tutor", "northwind", "admission", "interview"):
+        assert invented not in names

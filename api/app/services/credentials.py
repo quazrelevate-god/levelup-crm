@@ -45,7 +45,6 @@ from app.models import PasswordResetToken, RefreshToken, User
 __all__ = [
     "INVITE_TTL",
     "RESET_TTL",
-    "SIGNUP_TTL",
     "CredentialService",
     "IssuedResetToken",
     "TokenPurpose",
@@ -53,11 +52,6 @@ __all__ = [
 
 #: Long enough to survive a weekend in an inbox.
 INVITE_TTL = dt.timedelta(days=7)
-#: A signup link proves control of a mailbox, so it wants to be short — but
-#: not RESET's hour, which is sized for somebody already at the keyboard
-#: waiting for mail. A day covers "I signed up, then went to a meeting"
-#: without leaving an unverified account claimable for a week.
-SIGNUP_TTL = dt.timedelta(hours=24)
 #: Short, because the person asked for it moments ago.
 RESET_TTL = dt.timedelta(hours=1)
 
@@ -66,7 +60,6 @@ RESET_TTL = dt.timedelta(hours=1)
 #: register here expires too soon rather than lasting too long.
 _TTL_BY_PURPOSE: dict[str, dt.timedelta] = {
     "INVITE": INVITE_TTL,
-    "SIGNUP": SIGNUP_TTL,
     "RESET": RESET_TTL,
 }
 
@@ -77,12 +70,11 @@ _TOKEN_BYTES = 32
 class TokenPurpose:
     INVITE = "INVITE"
     RESET = "RESET"
-    #: Self-serve signup (docs/29). Its own purpose rather than INVITE's
-    #: because the two are not the same claim: an invite says a colleague
-    #: already vouched for this address, a signup says only that somebody
-    #: typed it. The distinction is visible in the audit trail, and it earns
-    #: the shorter TTL below.
-    SIGNUP = "SIGNUP"
+    #: Self-serve signup has no purpose here on purpose: it proves the address
+    #: with a code rather than a link (docs/29), so it mints nothing in this
+    #: table. Rows with purpose SIGNUP exist in deployments that ran the
+    #: earlier link-based flow; they are inert, and `_TTL_BY_PURPOSE` would
+    #: give any of them RESET's hour if one were ever reissued.
 
 
 @dataclass(frozen=True, slots=True)

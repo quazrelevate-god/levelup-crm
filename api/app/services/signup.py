@@ -7,11 +7,24 @@ why `app.bootstrap` keeps its guard. What changes here is narrower: a person
 who has never heard of this deployment can create a workspace of their own.
 It is off unless `SIGNUP_ENABLED` says otherwise.
 
-**Signup never joins an existing workspace.** Every signup provisions a new
-one and makes the caller its Root member. There is no code path here that
+**Two steps, because the password is chosen before the address is proved.**
+The form takes a name, an address, a company and a password; nothing exists in
+`users` yet. A six-digit code goes to the address, and only entering it
+creates the account and the workspace. So the mailbox is still what proves the
+address — it just proves it with a code the person types rather than a link
+they click.
+
+A pending signup is therefore **not** a user row. An unverified account in
+`users` would be a real account — invitable, listable, countable against a
+seat limit — and anybody could reserve an address they do not own by typing
+it. `SignupVerification` holds that state instead, and an abandoned signup
+leaves nothing the rest of the product can see.
+
+**Signup never joins an existing workspace.** Every verification provisions a
+new one and makes the caller its Root member. There is no code path here that
 takes a workspace name, or an id, or an invite code and puts somebody inside
-somebody else's tenant — that would be a tenancy breach wearing a form, and
-it is the single thing this module must never learn to do.
+somebody else's tenant — that would be a tenancy breach wearing a form, and it
+is the single thing this module must never learn to do.
 
 **What a new workspace gets.** Whatever `WorkspaceProvisioner` gives everyone:
 four built-in fields, four stages, a default lost-reason set, the system call
@@ -27,32 +40,30 @@ signup over unmetered provisioning is a stranger spending the operator's call
 credits, which is a funding bug rather than a permissions one and would not
 have shown up in any isolation test.
 
-**The password is never taken here.** Signup mints a SIGNUP credential and
-mails the link; the password is set through the same `/set-password` page an
-invited colleague uses, by the same `CredentialService.redeem`. So the mailbox
-is what proves the address, and this module handles no password at all.
+**Neither secret is ever stored in a readable form.** The password is argon2
+before it reaches the table, so the plaintext lives only as long as the
+request that carried it. The code is a SHA-256, as reset and refresh tokens
+are: six digits is a small enough space that a readable column plus one
+database dump is every pending signup in the deployment.
 
-**Squatting, and why a repeat signup re-sends instead of failing.** The user
-row has to exist to hold the token, so an unverified account is real for up to
-`SIGNUP_TTL`. Somebody can therefore type an address they do not own. Two
-things keep that from mattering: the account cannot be signed into (its hash
-is random and undisclosed, exactly as `app.bootstrap` leaves an owner's), and
-a second signup for an address whose account was never verified **re-issues
-the link** rather than answering "already registered". The real owner of the
-mailbox signs up, gets the mail, and takes the account; the squatter never
-held anything. The cost is a workspace named whatever the squatter typed,
-which its rightful owner can rename.
+**An address that already has an account gets no pending row and no code.**
+The answer to the caller is identical anyway — `start` reports nothing about
+which case it took. Anything else is a membership oracle, and for a B2B
+product "does this company use this tool" is itself worth knowing. The real
+owner of such an address is told separately that somebody tried, which is the
+notification that matters: it is their account being typed into a form.
 
-**The response says nothing about the address.** Identical whether it created
-an account, re-sent a link, or did nothing because a verified account already
-exists. `password-reset/request` is identical for the same reason: anything
-else is a membership oracle, and for a B2B product "does this company use this
-tool" is itself worth knowing.
+**Guessing is bounded on the row, not only in the rate limiter.** A budget
+held against an address is one a guesser clears by waiting; one held against
+an IP is one they clear by moving. `attempts` belongs to the signup itself,
+and only a fresh signup resets it.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import datetime as dt
+import hashlib
 import secrets
 
 from sqlalchemy import select
@@ -60,25 +71,54 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.passwords import PasswordHasherService
 from app.config import Settings
-from app.models.user import PasswordResetToken, User
-from app.models.workspace import Membership
-from app.services.credentials import CredentialService, IssuedResetToken, TokenPurpose
+from app.errors import api_error
+from app.models.user import SignupVerification, User
 from app.services.provisioning import WorkspaceProvisioner
 
-__all__ = ["SignupOutcome", "SignupService"]
+__all__ = ["CODE_TTL", "MAX_ATTEMPTS", "SignupService", "StartedSignup"]
+
+#: Long enough to find the mail, short enough that a code left in an unattended
+#: inbox stops being a key to a new workspace within the hour.
+CODE_TTL = dt.timedelta(minutes=15)
+
+#: Six digits is a million possibilities, which sounds like a lot and is not:
+#: without a cap, a script walks it. Five wrong answers kill the signup, and
+#: starting over means a new code and a new mail to the real address.
+MAX_ATTEMPTS = 5
+
+
+def _hash_code(code: str) -> str:
+    return hashlib.sha256(code.encode()).hexdigest()
+
+
+def _new_code() -> str:
+    """Six digits from the CSPRNG, leading zeros kept.
+
+    `secrets`, not `random`: this is a credential, and a predictable one is a
+    workspace anybody can take. Zero-padded rather than ranged from 100000, so
+    every code is equally likely and `000123` is a real code rather than an
+    impossible one.
+    """
+    return f"{secrets.randbelow(1_000_000):06d}"
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class SignupOutcome:
-    """What happened, for the caller to mail and then forget.
+class StartedSignup:
+    """What the router needs to send, and nothing it could leak.
 
-    `issued` is None when nothing should be sent — a verified account already
-    owns this address. The router must answer the same either way, so this
-    distinction never reaches the response body.
+    `code` is None when there is nothing to send — the address already has an
+    account. The router answers the same either way, so this distinction never
+    reaches the response body.
     """
 
-    user: User
-    issued: IssuedResetToken | None
+    email: str
+    full_name: str
+    code: str | None
+    expires_at: dt.datetime | None
+    #: True when the address already belongs to a real account. The router
+    #: tells *that* person somebody tried, which is theirs to know; the caller
+    #: filling in the form is told nothing.
+    address_in_use: bool = False
 
 
 class SignupService:
@@ -86,34 +126,113 @@ class SignupService:
         self._session = session
         self._settings = settings
 
-    async def sign_up(self, *, email: str, full_name: str, workspace_name: str) -> SignupOutcome:
-        """Create a workspace and its Root owner, or re-send an unused link.
+    async def start(
+        self,
+        *,
+        email: str,
+        full_name: str,
+        workspace_name: str,
+        password: str,
+        now: dt.datetime | None = None,
+    ) -> StartedSignup:
+        """Record a pending signup and return the code to mail.
 
-        Commits, because provisioning spans several flushes and a half-made
-        workspace is worse than none. The caller mails afterwards: sending
-        inside the transaction would mean a delivered link to a workspace a
-        later rollback removed.
+        Creates no user and no workspace: both wait for `verify`. Commits,
+        because the caller mails afterwards and a code delivered for a row a
+        later rollback removed is a code that can never work.
         """
+        moment = now or dt.datetime.now(dt.UTC)
         email = email.casefold()
-        credentials = CredentialService(self._session)
-        existing = await credentials.find_user(email)
 
-        if existing is not None:
-            return await self._resend_or_ignore(existing, credentials)
+        if await self._address_has_account(email):
+            return StartedSignup(
+                email=email,
+                full_name=full_name,
+                code=None,
+                expires_at=None,
+                address_in_use=True,
+            )
+
+        code = _new_code()
+        expires_at = moment + CODE_TTL
+        # Hashed here rather than on verification: it means the plaintext the
+        # request carried is not held anywhere until the code comes back, and
+        # the row is already the argon2 that `User.password_hash` will be.
+        password_hash = PasswordHasherService(self._settings).hash(password)
+
+        existing = await self._pending_for(email)
+        if existing is None:
+            self._session.add(
+                SignupVerification(
+                    email=email,
+                    full_name=full_name,
+                    workspace_name=workspace_name,
+                    password_hash=password_hash,
+                    code_hash=_hash_code(code),
+                    expires_at=expires_at,
+                )
+            )
+        else:
+            # Signing up again *is* "send it again", and it is also "I typed my
+            # company wrong". Replacing the row invalidates the previous code
+            # and resets the attempt count in one step, so there is never a
+            # second live code for one address.
+            existing.full_name = full_name
+            existing.workspace_name = workspace_name
+            existing.password_hash = password_hash
+            existing.code_hash = _hash_code(code)
+            existing.expires_at = expires_at
+            existing.attempts = 0
+            existing.consumed_at = None
+
+        await self._session.commit()
+        return StartedSignup(email=email, full_name=full_name, code=code, expires_at=expires_at)
+
+    async def verify(self, *, email: str, code: str, now: dt.datetime | None = None) -> User:
+        """Spend a code, create the account and provision the workspace.
+
+        Every failure answers the same way. Distinguishing "wrong code" from
+        "expired" from "no such signup" would tell somebody working through a
+        list of addresses which ones had a signup in flight.
+        """
+        moment = now or dt.datetime.now(dt.UTC)
+        email = email.casefold()
+
+        pending = await self._pending_for(email)
+        if (
+            pending is None
+            or pending.consumed_at is not None
+            or pending.expires_at <= moment
+            or pending.attempts >= MAX_ATTEMPTS
+        ):
+            raise self._rejected()
+
+        if not secrets.compare_digest(pending.code_hash, _hash_code(code)):
+            # Counted before the raise, and committed: a wrong guess that
+            # rolled back with the error would be a free guess.
+            pending.attempts += 1
+            await self._session.commit()
+            raise self._rejected()
+
+        # Re-checked at the moment of creation, not only at `start`. The two
+        # steps are minutes apart, and an invitation the person accepted in
+        # between would otherwise collide with the unique address here.
+        if await self._address_has_account(email):
+            pending.consumed_at = moment
+            await self._session.commit()
+            raise self._rejected()
 
         user = User(
             email=email,
-            full_name=full_name,
-            # Random and never disclosed, so the account cannot be signed into
-            # until the mailbox proves itself. `app.bootstrap` leaves its owner
-            # the same way, for the same reason.
-            password_hash=PasswordHasherService(self._settings).hash(secrets.token_urlsafe(32)),
+            full_name=pending.full_name,
+            # Chosen on the form, hashed at `start`, carried through unread.
+            password_hash=pending.password_hash,
         )
         self._session.add(user)
         await self._session.flush()
 
         await WorkspaceProvisioner(self._session).provision(
-            name=workspace_name,
+            name=pending.workspace_name,
             owner=user,
             # The one thing signup does that no other caller does. See the
             # module docstring: without it, a stranger's workspace is
@@ -121,52 +240,25 @@ class SignupService:
             metered_rate=self._settings.signup_wallet_rate_per_minute,
         )
 
-        issued = await credentials.issue(user=user, purpose=TokenPurpose.SIGNUP)
+        pending.consumed_at = moment
         await self._session.commit()
-        return SignupOutcome(user=user, issued=issued)
+        return user
 
-    async def _resend_or_ignore(self, user: User, credentials: CredentialService) -> SignupOutcome:
-        """An address that already has an account.
+    def _rejected(self) -> Exception:
+        """One answer for every way a code can fail to work."""
+        return api_error(
+            400,
+            "invalid_code",
+            "That code is not valid. It may have expired or already been used — "
+            "start again to get a new one.",
+        )
 
-        Re-send only if that account came from a signup nobody completed. A
-        verified account — or one created by an invite, or by bootstrap — is
-        left alone: re-issuing there would let anybody who knows a colleague's
-        address mail them a password link on demand, which is what
-        `password-reset/request` is for and is rate-limited as such.
-        """
-        if not await self._is_unverified_signup(user):
-            return SignupOutcome(user=user, issued=None)
-
-        issued = await credentials.issue(user=user, purpose=TokenPurpose.SIGNUP)
-        await self._session.commit()
-        return SignupOutcome(user=user, issued=issued)
-
-    async def _is_unverified_signup(self, user: User) -> bool:
-        """Whether this account was made by a signup and never claimed.
-
-        Read as "has a SIGNUP token that was never spent", rather than from a
-        column. A spent token is the act of verification — `redeem` sets the
-        password and marks it used in one step — so the token table already
-        records the answer and a new `is_verified` column would be a second
-        copy of it, free to disagree.
-
-        A user with no SIGNUP token at all was invited or bootstrapped, and is
-        not this method's business.
-        """
+    async def _pending_for(self, email: str) -> SignupVerification | None:
         rows = await self._session.execute(
-            select(PasswordResetToken.id).where(
-                PasswordResetToken.user_id == user.id,
-                PasswordResetToken.purpose == TokenPurpose.SIGNUP,
-                PasswordResetToken.used_at.is_(None),
-            )
+            select(SignupVerification).where(SignupVerification.email == email)
         )
-        if rows.first() is None:
-            return False
+        return rows.scalar_one_or_none()
 
-        # And still owns exactly the workspace that signup gave it. Somebody
-        # who was since invited elsewhere, or who has since built a team, is a real
-        # user whose unused first link is no longer a reason to re-send.
-        memberships = await self._session.execute(
-            select(Membership.id).where(Membership.user_id == user.id)
-        )
-        return len(memberships.all()) == 1
+    async def _address_has_account(self, email: str) -> bool:
+        rows = await self._session.execute(select(User.id).where(User.email == email))
+        return rows.first() is not None

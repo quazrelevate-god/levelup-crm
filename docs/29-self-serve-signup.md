@@ -1,9 +1,15 @@
 # 29 — Self-serve signup
 
-`POST /api/v1/auth/signup`. **Off unless `SIGNUP_ENABLED=true`.**
+`POST /api/v1/auth/signup` then `POST /api/v1/auth/signup/verify`.
+**Off unless `SIGNUP_ENABLED=true`.**
 
 This reverses a decision the product made deliberately, so §1 is the decision
 rather than the design.
+
+**Two steps.** The form takes a name, an address, a company name and a
+password; a six-digit code goes to the address; entering the code creates the
+account and the workspace. The mailbox is still what proves the address — it
+proves it with a code the person types rather than a link they click.
 
 ---
 
@@ -29,6 +35,7 @@ workspace's own settings.
 | First account | `app.bootstrap` | `app.bootstrap` — unchanged |
 | Later accounts | invited by a member | invited, **or** self-signed-up |
 | `POST /auth/signup` | 404 | 202 |
+| `POST /auth/signup/verify` | 404 | 201 |
 
 ---
 
@@ -82,79 +89,127 @@ refusing calls that work today.
 
 ---
 
-## 4. The password is never taken here
+## 4. The password is chosen on the form, before the address is proved
 
-Signup mints a `SIGNUP` credential and mails the link. The password is chosen
-on `/set-password`, through the same `CredentialService.redeem` an invited
-colleague uses. The mailbox is what proves the address, and this endpoint
-handles no password at all.
+So between the two steps there is a person who has typed a password and has
+not yet shown they can read mail at the address they typed. That state is a
+row in `signup_verifications`, **not** a user.
 
-`SIGNUP` is its own token purpose rather than reusing `INVITE`, because the two
-are not the same claim: an invite says a colleague already vouched for the
-address, a signup says only that somebody typed it. It earns a shorter TTL —
-**24 hours**, against `INVITE`'s 7 days and `RESET`'s hour. A purpose missing
-from `_TTL_BY_PURPOSE` falls back to the hour, so a new purpose that forgets to
-register expires too soon rather than lasting too long.
+That distinction is the whole design. An unverified row in `users` would be a
+real account — invitable, listable, countable against a seat limit — and
+anybody could reserve an address they do not own by typing it into a form. A
+pending signup is invisible to the rest of the product, and an abandoned one
+leaves nothing behind.
 
-The three purposes also get three different emails. Telling a self-signed-up
-founder that *"somebody asked to reset the password for this address"* would
-read as an intrusion on the one mail whose whole job is to look trustworthy
-enough to click.
+Neither secret is stored in a readable form:
 
----
+- **the password** is argon2 before it reaches the table, so the plaintext
+  exists only for the length of the request that carried it. It becomes
+  `users.password_hash` unchanged on verification — nothing re-hashes it, and
+  nothing reads it.
+- **the code** is a SHA-256, as reset and refresh tokens are. Six digits is a
+  small enough space that a readable column plus one database dump would hand
+  over every pending signup in the deployment at once.
 
-## 5. Squatting, and why a repeat signup re-sends
+**There is no `confirm_password` field on the API.** Typing a password twice
+guards against a typo on the person's own keyboard, which the browser can see
+and the server cannot: by the time two identical strings arrive, they say
+nothing that one string did not. The check is in the form, and a second copy
+of a password in a request body is a second thing to log by accident.
 
-The user row has to exist to hold the token, so an unverified account is real
-for up to 24 hours and somebody can type an address they do not own.
+**Verification returns no session.** It would be convenient to hand back
+tokens, and it would mean a second place that establishes a session with its
+own copy of token persistence and workspace selection. The client already has
+the password — it just typed it — so it signs in through `/auth/login` like
+everybody else.
 
-Two things keep that from mattering:
+### Guessing
 
-1. **The account cannot be signed into.** Its hash is random and never
-   disclosed, exactly as `app.bootstrap` leaves an owner's.
-2. **A second signup for an unclaimed account re-issues the link** instead of
-   answering "already registered". The rightful owner of the mailbox signs up,
-   gets the mail, and takes the account. The squatter never held anything.
+Six digits is a million possibilities, which sounds like a lot and is not.
+Three things bound it:
 
-The residue is a workspace named whatever the squatter typed, which its
-rightful owner can rename. That is the accepted cost of not adding a
-pending-signup table.
+| Bound | Where | Size | Cleared by |
+|---|---|---|---|
+| wrong answers kill the signup | `signup_verifications.attempts` | 5 | starting over |
+| per-address budget | Redis | 20 / window | waiting out the window |
+| per-IP budget | Redis | 60 / window | changing address |
 
-"Unclaimed" is read as *has an unspent `SIGNUP` token, and exactly one
-membership* — not from a column. A spent token **is** the act of verification,
-since `redeem` sets the password and marks it used in one step, so the token
-table already records the answer; an `is_verified` column would be a second
-copy of it, free to disagree.
+**The Redis budgets must stay above `MAX_ATTEMPTS`**, and a test asserts it.
+Set equal to it, the limiter answers 429 on the very attempt the row was about
+to refuse: the row's counter becomes unreachable, and a guesser who should
+have been stopped for good gets a fresh five every window instead. They were
+both 5 when this was first written, and the test that caught it is
+`test_the_rate_limiter_leaves_room_for_the_row_to_refuse`.
 
-A **verified** account, or one created by an invite or by bootstrap, is left
-alone. Re-issuing there would let anybody who knows a colleague's address mail
-them a password link on demand — that is what `password-reset/request` is for,
-and it is rate-limited as such.
+The row's counter is what matters: a counter in Redis is cleared by waiting,
+while the one on the row kills that signup for good. Both exist because the
+row's counter is reachable only after a database lookup, and a flood should be
+refused before it gets there.
 
----
+The code's shape is validated by the schema, so a malformed guess answers 422
+and never reaches the counter — otherwise a client bug, or a script posting
+junk, would burn a real person's five tries.
+
+## 5. An address that already has an account
+
+No pending row, no code, and the account is not touched — in particular its
+password is not replaced. The response is identical to a successful start
+(§6), so the form reveals nothing.
+
+The owner of that address is mailed separately: *somebody tried to sign up
+with this address, no account was created, sign in or reset instead.* That is
+not a courtesy. The only person who learns anything is the one who already
+owns the mailbox, and what they learn is that their address was typed into a
+signup form — which is theirs to know.
+
+So somebody who types an address they do not own simply never receives a code.
+There is no squatting window at all, because nothing was reserved: the earlier
+link-based design created the user row up front and had to reason about
+re-issuing links to unclaimed accounts. Two steps removed that problem rather
+than solving it.
+
+The address is checked **twice** — at `start` and again at the moment of
+creation. The steps are minutes apart, and an invitation accepted in between
+would otherwise collide with the unique constraint on `users.email`.
+
+### Signing up again
+
+Replaces the pending row: new code, previous code dead, attempt count reset.
+That is deliberately the same operation as "send me the code again", so there
+is no resend endpoint and never a second live code for one address. It is also
+how somebody fixes a company name they mistyped, and how somebody who fumbled
+their code five times gets back in.
 
 ## 6. What the response gives away
 
-Nothing. 202 and an identical body whether signup created an account, re-sent
-a link, or did nothing because the address is in use.
+Nothing. 202 and an identical body whether signup recorded a pending row,
+replaced an earlier one, or did nothing because the address already has an
+account.
 
 `password-reset/request` is identical for the same reason: anything else is a
 membership oracle, and for a B2B product *"does this company use this tool"* is
 itself commercially interesting. The frontend copy has to keep that promise
-too — "check your email" is true in all three cases, and there is deliberately
-no "that address is taken" message anywhere in the UI.
+too — the code step is shown in all three cases, and there is deliberately no
+"that address is taken" message anywhere in the UI.
 
 ---
 
 ## 7. Rate limiting
 
-`signup:ip:<ip>`, default **5 per hour**, via the existing `AuthRateLimiter`.
+Both steps, with different budgets, because they are attacked differently.
 
-By IP only, unlike login. The email cannot be a budget here: every signup
-presents a *different* address, so an email counter would read 1 forever while
-one host created a thousand workspaces. And a signup costs far more than a
-failed login — it provisions a workspace, its templates, its stages, its
-dispositions and a wallet.
+**`signup:ip:<ip>`** — default 5 per hour, **by IP only**. The address cannot
+be a budget on this step: every signup presents a *different* one, so an email
+counter would read 1 forever while one host created a thousand workspaces. And
+a signup costs far more than a failed login — it provisions a workspace, its
+templates, its stages, its dispositions and a wallet.
+
+**`signup_verify:email:<address>`** and **`signup_verify:ip:<ip>`** — the
+address *is* a budget here, because on this step it is not a new one each
+time: it is the one being attacked, and a guesser works it over and over. The
+IP budget (4× the address one) is the backstop for the same guesser spreading
+across many addresses. Both are the outer bound; `attempts` on the row is the
+real one (§4).
 
 ---
 
@@ -188,8 +243,11 @@ the boundary; the frontend's is decoration.**
   per-workspace, admin-configured policy. Do not add it to this endpoint.
 - **No captcha.** The IP budget is the only abuse control. A deployment facing
   real signup spam needs more.
-- **No cleanup of abandoned signups.** A workspace whose token expired unused
-  sits there. Harmless, but it accumulates, and `soft delete everywhere` means
-  nothing is reclaiming it.
+- **Nothing sweeps expired `signup_verifications` rows.** They are inert — an
+  expired code cannot be used — but they accumulate, and the table has an
+  index on `expires_at` precisely so a sweep is cheap when somebody writes it.
 - **No operator view of self-signed-up tenants.** They appear in the operator
   console alongside provisioned customers with nothing marking which is which.
+- **Rows with `purpose = 'SIGNUP'` exist in `password_reset_tokens`** in any
+  deployment that ran the earlier link-based flow. They are inert and nothing
+  issues them any more.

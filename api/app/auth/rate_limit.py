@@ -24,6 +24,16 @@ from redis.asyncio import Redis
 
 from app.config import Settings
 
+#: Code-guess budgets for one window. Both must stay **above**
+#: `services.signup.MAX_ATTEMPTS`, or the limiter answers 429 on the very
+#: attempt the row was about to refuse and the row's counter — the one that
+#: kills a signup for good rather than until the window rolls — is never
+#: reached. The relationship is asserted in `tests/test_signup_api.py` rather
+#: than imported, because importing the service here is a circular import and
+#: because a test also catches somebody raising MAX_ATTEMPTS past these.
+SIGNUP_VERIFY_EMAIL_BUDGET = 20
+SIGNUP_VERIFY_IP_BUDGET = 60
+
 __all__ = ["AuthRateLimiter", "RateLimitExceededError"]
 
 
@@ -67,6 +77,34 @@ class AuthRateLimiter:
         await self._check(
             window=self._signup_window,
             budgets=[(f"signup:ip:{client_ip}", self._signup_ip_limit)],
+        )
+
+    async def check_signup_verify(self, *, email: str, client_ip: str) -> None:
+        """Budget code guesses, per address and per IP.
+
+        Both, unlike `check_signup`, because here the address is not a new one
+        each time — it is the one being attacked, and a guesser works it over
+        and over. The per-IP budget is the backstop for the same guesser
+        spreading over many addresses.
+
+        This is the outer bound, not the real one. `SignupVerification.attempts`
+        is the real one: a counter in Redis is cleared by waiting out the
+        window, while the one on the row kills that signup for good. Both
+        exist because the row's counter is reachable only after a lookup, and
+        a flood should be refused before it reaches the database.
+
+        **Which is why these budgets are their own numbers, not the signup
+        limit.** Set equal to `MAX_ATTEMPTS`, the limiter answers 429 on the
+        very attempt the row was about to refuse, and the row's counter is
+        unreachable. Four signups' worth per address leaves room for somebody
+        who mistyped, started over, and mistyped again.
+        """
+        await self._check(
+            window=self._signup_window,
+            budgets=[
+                (f"signup_verify:email:{email.casefold()}", SIGNUP_VERIFY_EMAIL_BUDGET),
+                (f"signup_verify:ip:{client_ip}", SIGNUP_VERIFY_IP_BUDGET),
+            ],
         )
 
     # --- login -------------------------------------------------------------

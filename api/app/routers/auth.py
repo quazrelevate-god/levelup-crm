@@ -42,13 +42,14 @@ from app.schemas.auth import (
     ResolvedPermissions,
     SignupRequest,
     SignupResponse,
+    SignupVerifyRequest,
     TokenResponse,
     UserSummary,
 )
 from app.services.auth import AuthService
 from app.services.credentials import CredentialService, IssuedResetToken, TokenPurpose
 from app.services.email import Outgoing, build_sender
-from app.services.signup import SignupService
+from app.services.signup import SignupService, StartedSignup
 from app.tenancy.scoping import resolve_visible_membership_ids
 
 logger = logging.getLogger(__name__)
@@ -129,20 +130,69 @@ async def signup(
             headers={"Retry-After": str(exc.retry_after_seconds)},
         ) from exc
 
-    outcome = await SignupService(session, settings).sign_up(
+    started = await SignupService(session, settings).start(
         email=str(payload.email),
         full_name=payload.full_name.strip(),
         workspace_name=payload.workspace_name.strip(),
+        password=payload.password,
     )
 
-    # After the commit, never inside it: a delivered link to a workspace that
-    # a rollback removed is worse than a signup that has to be retried.
-    if outcome.issued is not None:
-        await send_credential_email(request, user=outcome.user, issued=outcome.issued)
+    # After the commit, never inside it: a code delivered for a row that a
+    # rollback removed is a code that can never work.
+    await send_signup_code(request, started=started)
 
     return SignupResponse(
         status="accepted",
-        message="Check your email for a link to finish setting up your account.",
+        message="Check your email for the six-digit code.",
+    )
+
+
+@router.post(
+    "/auth/signup/verify",
+    response_model=SignupResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Confirm the emailed code and create the workspace",
+)
+async def verify_signup(
+    payload: SignupVerifyRequest,
+    request: Request,
+    limiter: Annotated[AuthRateLimiter, Depends(get_auth_rate_limiter)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> SignupResponse:
+    """Second half of signup (docs/29): the code proves the address.
+
+    Gated on the same flag, and for the same reason — a deployment that turned
+    self-serve off between the two steps should not finish a signup that is
+    already in flight.
+
+    **Returns no session.** It would be convenient to hand back tokens here,
+    and it would mean a second place that establishes a session, with its own
+    copy of workspace selection and token persistence. The client already has
+    the password — it just typed it — so it signs in through `/auth/login`
+    like everybody else, and there stays exactly one way into the product.
+    """
+    settings = request.app.state.settings
+    if not settings.signup_enabled:
+        raise not_found()
+
+    email = str(payload.email)
+    try:
+        # Both budgets: the address stops somebody grinding one signup's codes,
+        # and the IP stops them spreading the same grind over many addresses.
+        await limiter.check_signup_verify(email=email, client_ip=_client_ip(request))
+    except RateLimitExceededError as exc:
+        raise api_error(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many attempts. Try again later.",
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
+
+    await SignupService(session, settings).verify(email=email, code=payload.code)
+
+    return SignupResponse(
+        status="created",
+        message="Your workspace is ready. Sign in to open it.",
     )
 
 
@@ -334,15 +384,87 @@ _CREDENTIAL_WORDING: dict[str, tuple[str, str]] = {
         "You have been invited to a workspace",
         "Somebody has invited you to a workspace. ",
     ),
-    TokenPurpose.SIGNUP: (
-        "Confirm your email address",
-        "You asked to create a workspace. Confirming this address finishes it. ",
-    ),
     TokenPurpose.RESET: (
         "Set a new password",
         "Somebody asked to reset the password for this address. ",
     ),
 }
+
+
+async def send_signup_code(request: Request, *, started: StartedSignup) -> None:
+    """Mail the six-digit code. Best effort — never fails the caller.
+
+    Two different messages, and which one is sent is the one thing about the
+    address that leaves this server:
+
+    - a pending signup gets the code
+    - an address that already has an account gets told somebody tried to sign
+      up with it, and is pointed at signing in or resetting
+
+    The second is not a courtesy. The only person who learns anything here is
+    the one who already owns the mailbox, and what they learn is that their
+    address was typed into a signup form — which is theirs to know. The caller
+    who filled in the form is told nothing either way: the response body is
+    identical, so the mail, or its absence, is the only signal.
+
+    Never fails the request. A signup that 500s because an SMTP server was
+    briefly unreachable is a signup whose row exists and whose owner was told
+    it did not.
+    """
+    settings = request.app.state.settings
+    sender = getattr(request.app.state, "email_sender", None) or build_sender(settings)
+    sign_in = f"{settings.app_base_url.rstrip('/')}/login"
+
+    if started.address_in_use:
+        subject = "Somebody tried to sign up with your address"
+        lines = [
+            "Hello,",
+            "",
+            "Someone filled in the signup form with this address, which already "
+            "has an account. No new account was created and nothing has changed.",
+            "",
+            f"If that was you, sign in instead: {sign_in}",
+            "If you have forgotten your password, use the 'Forgotten your "
+            "password?' link there.",
+            "",
+            "If it was not you, you can ignore this — whoever typed it cannot "
+            "see your account or get into it.",
+            "",
+        ]
+    else:
+        subject = "Your code to finish creating your workspace"
+        lines = [
+            f"Hello {started.full_name},",
+            "",
+            "Your confirmation code is:",
+            "",
+            f"    {started.code}",
+            "",
+            f"Enter it on the signup page. It expires in about "
+            f"{_minutes_until(started.expires_at)} minutes, and works once.",
+            "",
+            "If you did not ask to create a workspace, you can ignore this — "
+            "nothing was created and nothing will be.",
+            "",
+        ]
+
+    try:
+        await sender.send(
+            Outgoing(to=(started.email,), subject=subject, body="\n".join(lines))
+        )
+    except Exception:
+        logger.exception("signup_code_email.failed")
+
+
+def _minutes_until(moment: dt.datetime | None) -> int:
+    """Whole minutes from now, never less than one.
+
+    "expires in 0 minutes" reads as already dead, on a code that still works.
+    """
+    if moment is None:  # pragma: no cover - only the in-use branch, which omits it
+        return 1
+    seconds = (moment - dt.datetime.now(dt.UTC)).total_seconds()
+    return max(int(seconds // 60), 1)
 
 
 async def send_credential_email(

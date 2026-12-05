@@ -17,6 +17,7 @@ __all__ = [
     "RefreshRequest",
     "SignupRequest",
     "SignupResponse",
+    "SignupVerifyRequest",
     "TokenResponse",
     "UserSummary",
     "WorkspaceSummary",
@@ -37,9 +38,16 @@ class SignupRequest(BaseModel):
     instead of having it quietly ignored. A field silently dropped today is a
     field somebody wires up tomorrow.
 
-    No password field, either. The address is proved by the mailbox, and the
-    password is chosen on `/set-password` through the same path an invited
-    colleague uses.
+    The password is taken here and the address is proved afterwards, by a code
+    mailed to it. Nothing is created in `users` until that code comes back, so
+    a password arriving before any proof of the address is not a password
+    attached to an account somebody else owns.
+
+    **There is no `confirm_password`.** Typing it twice is a guard against a
+    typo on the person's own keyboard, which the form can see and the server
+    cannot: by the time two identical strings arrive here they tell us
+    nothing, and a second copy of a password is a second thing to log by
+    accident. The check belongs in the browser, and it is there.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -49,15 +57,36 @@ class SignupRequest(BaseModel):
     #: The new workspace's name. Duplicates are fine — `_unique_slug` gives it
     #: its own slug, because two real companies may share a name.
     workspace_name: str = Field(min_length=1, max_length=200)
+    #: The same floor `/set-password` enforces. A self-chosen password on a
+    #: brand-new workspace is no less worth protecting than a reset one.
+    password: str = Field(min_length=MIN_PASSWORD_LENGTH, max_length=MAX_PASSWORD_LENGTH)
+
+
+class SignupVerifyRequest(BaseModel):
+    """The code from the email, and the address it was sent to.
+
+    `extra="forbid"` for the same reason as above: this step is where the
+    account is actually created, so a body that smuggles in a workspace or a
+    permission template is refused rather than ignored.
+
+    The code is exactly six digits. Validating the shape here means a
+    malformed guess never reaches the attempt counter — otherwise a client
+    bug, or a script posting junk, would burn a real signup's five tries.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    email: EmailStr
+    code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
 
 
 class SignupResponse(BaseModel):
     """Deliberately uninformative.
 
-    Identical whether an account was created, a link re-sent, or nothing done
-    because the address is already in use. Anything else makes signup an
-    oracle for "is this person a customer", which `password-reset/request`
-    refuses to be for the same reason.
+    Identical whether a code was sent, a previous one replaced, or nothing
+    done because the address already has an account. Anything else makes
+    signup an oracle for "is this person a customer", which
+    `password-reset/request` refuses to be for the same reason.
     """
 
     model_config = ConfigDict(frozen=True)
