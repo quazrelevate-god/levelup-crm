@@ -54,6 +54,14 @@ COPY . .
 
 ARG VITE_API_BASE_URL
 ENV VITE_API_BASE_URL=$VITE_API_BASE_URL
+# Same deal, and the same trap: a runtime variable would do nothing here. With
+# this unset the login page simply does not offer "Create a workspace" — which
+# is correct for an invite-only deployment, and is also exactly what a missing
+# ARG looks like, so the two are indistinguishable from the outside. The API's
+# SIGNUP_ENABLED is the real boundary either way; this only decides whether the
+# link is drawn (docs/29 §8).
+ARG VITE_SIGNUP_ENABLED
+ENV VITE_SIGNUP_ENABLED=$VITE_SIGNUP_ENABLED
 RUN pnpm build
 
 
