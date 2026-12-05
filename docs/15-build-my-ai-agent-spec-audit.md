@@ -62,7 +62,7 @@ behaves differently from the brief.
 | 8 | Check permitted calling window | Exists | G3 — 403 `outside_calling_window`, evaluated in the workspace timezone |
 | 9 | Bolna integration: initiate, store call id, status, completion webhook, summary, extractions | Exists | `integrations/bolna.py`, `services/voice_calls.py`, `docs/06-voice-integration-contract.md`, `docs/10-phase2-bolna-integration.md` |
 | 10 | AI summary display | Exists | `features/calls/AiCallSummaryCard.tsx`, `routes/CallDetailPage.tsx` |
-| 10 | Extraction **comparison table**, highlight mismatches, accept / edit / reject, never auto-overwrite form data, change history | **Conflict + Gap** | Today extraction **auto-writes** to lead fields inside the call's `AUTOMATION` changeset, gated by per-mapping confidence thresholds (`services/voice_extraction.py`). Below-threshold and unmapped values become timeline notes. That is a deliberate, documented design — but it is the opposite of the brief's "never automatically overwrite". Needs a review queue, and a workspace setting choosing auto-write vs review. Change history already exists (every write is an action in a changeset, rule 5). |
+| 10 | Extraction **comparison table**, highlight mismatches, accept / edit / reject, never auto-overwrite form data, change history | Exists | G2 — the conflict is now a workspace setting. `auto_write` (the default, today's behaviour) vs `review`, which writes nothing and queues both values for a person. [`18-extraction-review.md`](18-extraction-review.md) |
 | 11 | AI Calls page / call history, multiple calls per lead, error detail | Exists | `routes/CallDetailPage.tsx`, `services/voice_history.py` |
 | 12 | Notification bell, unread count, dropdown, mark read, realtime | Exists | G1 + G4 — [`17-notifications.md`](17-notifications.md) |
 | 13 | Campaign source analytics (per-source leads, conversion rates) | Partial | reports engine can segment by any field once UTM fields exist (Config); a `campaign` feature flag already exists (`tenancy/features.py`) |
@@ -77,7 +77,8 @@ behaves differently from the brief.
 ## 2. What actually has to be built
 
 Four code gaps and one configuration pass. Nothing else in the brief needs
-code. **G1, G3 and G4 are built**; G2 remains.
+code. **All four are built**; only C1, the configuration pass, is outstanding —
+and it is not code.
 
 ### G1 — Notifications — **BUILT**
 One row per recipient per event, four product kinds, bell with unread badge
@@ -87,12 +88,19 @@ on. A bulk import notifies nobody.
 
 See [`17-notifications.md`](17-notifications.md).
 
-### G2 — Extraction review queue
+### G2 — Extraction review queue — **BUILT**
 A workspace setting: extraction `auto_write` (today's behaviour) vs `review`.
-In `review`, a completed call produces a pending-extraction record instead of
-field writes; the UI shows original vs extracted side by side with mismatches
-highlighted; accept / edit / reject writes through the normal write-filter and
-opens its own changeset so it is undoable.
+In `review`, a completed call queues every mapped value instead of writing any;
+the queue shows what the field held when the call ended beside what the agent
+heard, and accept / edit / reject opens its own `SINGLE_EDIT` changeset so one
+reviewer's decision is undoable on its own. `original_value` is frozen at queue
+time, so a lead edited under a pending row is reported rather than silently
+overwritten. Accepting needs Edit on the field; viewing is not enough.
+
+See [`18-extraction-review.md`](18-extraction-review.md).
+`app/services/voice_review.py` · `tests/test_voice_extraction_review.py`
+(48 tests) · `/extraction-reviews`, and the mode on Settings → Voice
+extraction.
 
 ### G3 — Call eligibility gate — **BUILT**
 Two checks before Bolna is called, both workspace config: a nominated consent

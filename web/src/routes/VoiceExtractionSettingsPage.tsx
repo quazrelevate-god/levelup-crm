@@ -21,6 +21,7 @@ import { Select } from '@/components/ui/select'
 import { useAuth } from '@/features/auth/context'
 import { useLeadFields } from '@/features/fields/api'
 import { CallEligibilityCard } from '@/features/voice/CallEligibilityCard'
+import { ExtractionModeCard } from '@/features/voice/ExtractionModeCard'
 import {
   useCreateVoiceExtractionMapping,
   useDeleteVoiceExtractionMapping,
@@ -172,6 +173,9 @@ export function VoiceExtractionSettingsPage() {
         </div>
         <Button onClick={beginCreate}>Add mapping</Button>
       </div>
+
+      {/* Ahead of the mappings: this setting decides what a mapping does. */}
+      <ExtractionModeCard workspaceId={workspaceId} />
 
       <CallEligibilityCard workspaceId={workspaceId} leadFields={editableFields} />
 

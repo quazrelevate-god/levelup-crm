@@ -602,6 +602,31 @@ export function voiceCall(overrides: Record<string, unknown> = {}) {
   }
 }
 
+/**
+ * One queued extraction (docs/18). Differs from the stored value by default,
+ * because a row whose values agree is the uninteresting case.
+ */
+export function extractionReview(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'review-1',
+    lead_id: 'lead-1',
+    call_id: 'call-newest',
+    disposition_name: 'Interested Course',
+    target_field_key: 'course_interest',
+    target_field_label: 'Course interest',
+    extracted_value: 'Breakthrough Filmmaking',
+    original_value: 'Screenwriting',
+    confidence: '0.72',
+    status: 'PENDING',
+    accepted_value: null,
+    rejection_reason: null,
+    decided_at: null,
+    decided_by_id: null,
+    created_at: '2026-12-05T09:00:00Z',
+    ...overrides,
+  }
+}
+
 /** The detail read: the summary shape plus everything heavy. */
 export function voiceCallDetail(overrides: Record<string, unknown> = {}) {
   return {
@@ -790,6 +815,10 @@ export interface StubOptions {
   readonly voiceCallDetails?: Record<string, Record<string, unknown>>
   /** When false, both voice-call reads answer 403 insufficient_permissions. */
   readonly callHistoryAllowed?: boolean
+  /** Which mode `GET /voice/extraction-mode` reports. Defaults to auto_write. */
+  readonly extractionMode?: 'auto_write' | 'review'
+  /** The rows `GET /voice/extraction-reviews` returns, in queue order. */
+  readonly extractionReviews?: Record<string, unknown>[]
   /**
    * The lead timeline `GET /leads/{id}/actions` returns. Defaults to `TIMELINE`.
    *
@@ -1072,6 +1101,11 @@ export async function stubApi(page: Page, options: StubOptions = {}): Promise<St
   let currentLeads = [...(options.leads ?? [lead()])]
   let currentTimeline = [...(options.timeline ?? TIMELINE)]
   let currentVoiceCalls = [...(options.voiceCalls ?? [])]
+  //: Held as state, not a fixed response, so a spec can switch the mode in
+  //: the UI and then see the page read its own change back.
+  let extractionMode: 'auto_write' | 'review' = options.extractionMode ?? 'auto_write'
+  //: Decided rows leave the pending tab, which is what the real queue does.
+  let currentReviews = [...(options.extractionReviews ?? [])]
   let savedFilters: Record<string, unknown>[] = []
   let currentLayout: Record<string, unknown> | null = null
   //: The last search body the page sent, so a spec can assert the *shape* of
@@ -2226,6 +2260,63 @@ export async function stubApi(page: Page, options: StubOptions = {}): Promise<St
         body: 'Hi Ada Lead, we will call you on +919876543210. Ref: ',
         unresolved: ['secret_code'],
       })
+    }
+
+    // --- extraction review (docs/18) -------------------------------------
+    if (path.endsWith('/voice/extraction-mode')) {
+      if (method === 'PUT') {
+        const body = JSON.parse(route.request().postData() ?? '{}') as {
+          mode?: 'auto_write' | 'review'
+        }
+        extractionMode = body.mode ?? extractionMode
+      }
+      return json(route, 200, {
+        mode: extractionMode,
+        pending: currentReviews.filter((row) => row.status === 'PENDING').length,
+      })
+    }
+
+    if (path.endsWith('/voice/extraction-reviews/pending-count')) {
+      return json(route, 200, {
+        pending: currentReviews.filter((row) => row.status === 'PENDING').length,
+      })
+    }
+
+    const reviewDecision = /\/voice\/extraction-reviews\/([^/]+)\/(accept|reject)$/.exec(path)
+    if (reviewDecision) {
+      const [, reviewId, verb] = reviewDecision
+      const body = JSON.parse(route.request().postData() ?? '{}') as {
+        value?: unknown
+        reason?: string
+      }
+      let decided: Record<string, unknown> | null = null
+      currentReviews = currentReviews.map((row) => {
+        if (row.id !== reviewId) return row
+        decided = {
+          ...row,
+          status: verb === 'accept' ? 'ACCEPTED' : 'REJECTED',
+          accepted_value:
+            verb === 'accept' ? (body.value ?? row.extracted_value) : null,
+          rejection_reason: verb === 'reject' ? (body.reason ?? null) : null,
+          decided_at: '2026-12-05T10:00:00Z',
+        }
+        return decided
+      })
+      if (!decided) return json(route, 404, { detail: { code: 'not_found', message: 'gone' } })
+      return json(route, 200, {
+        review: decided,
+        stale: false,
+        pending: currentReviews.filter((row) => row.status === 'PENDING').length,
+      })
+    }
+
+    if (path.endsWith('/voice/extraction-reviews')) {
+      const status = url.searchParams.get('status') ?? 'PENDING'
+      const call = url.searchParams.get('call_id')
+      const rows = currentReviews.filter(
+        (row) => row.status === status && (!call || row.call_id === call),
+      )
+      return json(route, 200, { items: rows, total: rows.length, limit: 50, offset: 0 })
     }
 
     // --- notifications (docs/17) -----------------------------------------

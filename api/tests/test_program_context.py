@@ -380,6 +380,10 @@ async def test_existing_user_data_is_unchanged_and_two_keys_are_added(
         # The caller context (`app.services.lead_context`) rides alongside and
         # is tested in `test_lead_context.py`; this test is about the programme.
         "crm_lead_context",
+        # The welcome line (`voice_followup.OPENING_KEY`) rides alongside too.
+        # It goes on every call, first or follow-up, because a Bolna agent has
+        # one welcome message and the only way to vary it is to send it.
+        "call_opening",
     }
     assert added == {"crm_program_name", "crm_program_context"}
     assert user_data["crm_program_name"] == "Tide Pool Diving"

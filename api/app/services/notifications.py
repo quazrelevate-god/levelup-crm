@@ -248,13 +248,26 @@ def render(notification: Notification, *, projected: dict[str, Any] | None) -> R
         # values the way a field key could. Naming them would be a new leak
         # surface for no gain: the operator has to open the call to verify
         # anything anyway, and that page already projects per reader.
+        # `pending` is the review-mode half (docs/18): values queued for a
+        # decision rather than declined. Also a count, for the same reason —
+        # and the two are reported separately because only one of them is
+        # somebody's job. A declined value is a note on the timeline; a queued
+        # one is waiting for a person.
         count = notification.context.get("unapplied")
-        message = f"AI extraction for {who} needs verification"
+        pending = notification.context.get("pending")
+        parts: list[str] = []
+        if isinstance(pending, int) and pending > 0:
+            noun = "value is" if pending == 1 else "values are"
+            parts.append(f"{pending} extracted {noun} awaiting review")
         if isinstance(count, int) and count > 0:
             noun = "value was" if count == 1 else "values were"
-            message = f"{message} — {count} extracted {noun} not applied automatically."
-        else:
-            message = f"{message}."
+            # "extracted" is repeated rather than hoisted into the stem. Each
+            # clause usually appears alone — only review mode produces both —
+            # and a clause that reads as a whole sentence on its own is worth
+            # one redundant word on the rare occasion they are joined.
+            parts.append(f"{count} extracted {noun} not applied automatically")
+        stem = f"AI extraction for {who} needs verification"
+        message = f"{stem} — {', '.join(parts)}." if parts else f"{stem}."
 
     return RenderedNotification(notification=notification, message=message, lead_headline=headline)
 

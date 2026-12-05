@@ -161,6 +161,18 @@ class NotificationKind(enum.StrEnum):
     EXTRACTION_MISMATCH = "EXTRACTION_MISMATCH"
 
 
+class ExtractionReviewStatus(enum.StrEnum):
+    """Where one queued extraction stands (docs/18).
+
+    A product enum, not workspace vocabulary: these name what the *reviewer*
+    did, and a customer can neither invent a fourth nor rename these three.
+    """
+
+    PENDING = "PENDING"
+    ACCEPTED = "ACCEPTED"
+    REJECTED = "REJECTED"
+
+
 class PermissionGrant(enum.StrEnum):
     """The four independent grants in the field matrix (§6.4).
 

@@ -40,6 +40,7 @@ The service reads its own mappings but never writes them; the CRUD lives in
 from __future__ import annotations
 
 import dataclasses
+import uuid
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -53,6 +54,7 @@ from app.schemas.voice import VoiceExecutionWebhook
 from app.services.actions import ActionWriter
 from app.services.leads import LeadService
 from app.services.voice_postcall import flatten_extractions
+from app.services.voice_review import REVIEW, ReviewService, read_extraction_mode
 from app.tenancy.session import ScopedSession
 
 __all__ = ["ExtractionOutcome", "VoiceExtractionService", "summary_disposition_conflict"]
@@ -72,6 +74,9 @@ class ExtractionOutcome:
     #: Disposition names whose payload entry was malformed and defensively
     #: skipped — not a note, because we cannot say what the value was.
     skipped: list[str] = dataclasses.field(default_factory=list)
+    #: Disposition names queued for a human instead of written, in `review`
+    #: mode. Empty in `auto_write`, which is the default.
+    queued: list[str] = dataclasses.field(default_factory=list)
 
 
 def summary_disposition_conflict(
@@ -107,12 +112,34 @@ class VoiceExtractionService:
         leads: LeadService,
         actor_id: Any = None,
         summary_disposition: str | None = None,
+        reviews: ReviewService | None = None,
+        call_id: uuid.UUID | None = None,
     ) -> None:
         self._session = session
         self._workspace = workspace
         self._leads = leads
         self._actor_id = actor_id
         self._summary_disposition = summary_disposition
+        # Present together or not at all: queueing needs somewhere to put the
+        # row and a call to hang it off. `apply` re-checks rather than trusting
+        # the caller, because a review mode that silently fell back to writing
+        # would be the worst failure this module could have.
+        self._reviews = reviews
+        self._call_id = call_id
+
+    @property
+    def _queueing(self) -> bool:
+        """Whether this pass queues instead of writing.
+
+        Both the mode *and* the collaborators: a workspace in `review` mode
+        whose caller did not supply a queue must not write to fields as a
+        consolation. `apply` refuses the pass instead.
+        """
+        return (
+            read_extraction_mode(self._workspace.settings) == REVIEW
+            and self._reviews is not None
+            and self._call_id is not None
+        )
 
     async def _load_mappings(self) -> dict[str, VoiceExtractionMapping]:
         """Enabled mappings for this workspace, keyed by disposition name.
@@ -203,6 +230,16 @@ class VoiceExtractionService:
         if not isinstance(extracted, dict) or not extracted:
             return outcome
 
+        # A workspace in review mode whose caller supplied no queue writes
+        # nothing at all. Falling through to the write path would be the one
+        # unacceptable outcome here: an operator who switched the mode on has
+        # said "never apply these automatically", and a wiring mistake must
+        # not quietly reinstate it. Doing nothing is recoverable — the call,
+        # its summary and its raw extractions are all still recorded, and
+        # re-queueing is a fix. An overwrite is not.
+        if read_extraction_mode(self._workspace.settings) == REVIEW and not self._queueing:
+            return outcome
+
         mappings = await self._load_mappings()
         identity_key = await self._leads.identity_key()
 
@@ -291,30 +328,37 @@ class VoiceExtractionService:
                 outcome.skipped.append(disposition)
                 continue
 
-            if confidence is None:
-                await self._note(
-                    writer,
-                    lead,
-                    body=(
-                        f"Voice extraction '{disposition}' skipped: no confidence "
-                        f"reported (threshold {float(mapping.min_confidence):.2f})."
-                    ),
-                )
-                outcome.noted.append(disposition)
-                continue
+            # The confidence gate, and the one place review mode changes an
+            # earlier decision rather than only the final write. In review
+            # mode the mapping's threshold decides nothing: a human decides
+            # everything, and noting the low-confidence half here would leave
+            # the confident half to be queued while the doubtful half — the
+            # half most worth a person's eyes — went only to the timeline.
+            if not self._queueing:
+                if confidence is None:
+                    await self._note(
+                        writer,
+                        lead,
+                        body=(
+                            f"Voice extraction '{disposition}' skipped: no confidence "
+                            f"reported (threshold {float(mapping.min_confidence):.2f})."
+                        ),
+                    )
+                    outcome.noted.append(disposition)
+                    continue
 
-            if confidence < mapping.min_confidence:
-                await self._note(
-                    writer,
-                    lead,
-                    body=(
-                        f"Voice extraction '{disposition}' below threshold: "
-                        f"confidence {float(confidence):.2f} < "
-                        f"{float(mapping.min_confidence):.2f}. Value not written."
-                    ),
-                )
-                outcome.noted.append(disposition)
-                continue
+                if confidence < mapping.min_confidence:
+                    await self._note(
+                        writer,
+                        lead,
+                        body=(
+                            f"Voice extraction '{disposition}' below threshold: "
+                            f"confidence {float(confidence):.2f} < "
+                            f"{float(mapping.min_confidence):.2f}. Value not written."
+                        ),
+                    )
+                    outcome.noted.append(disposition)
+                    continue
 
             # Target field must exist, not be hidden, and grant Edit to the
             # caller. The last check is the FieldWriteFilter inside
@@ -332,6 +376,46 @@ class VoiceExtractionService:
                     ),
                 )
                 outcome.noted.append(disposition)
+                continue
+
+            # The review-mode branch. Everything above still applies: a
+            # summary disposition, the identity field, an invalid value, an
+            # empty one and a missing field are all refused in both modes,
+            # because none of them is a confidence judgment a reviewer should
+            # be offered. Only the *write* becomes a queue entry.
+            #
+            # The confidence gate deliberately does not run here. In review
+            # mode the threshold decides nothing: a human decides everything,
+            # and queueing only the low-confidence half would reintroduce
+            # exactly the silent overwrite this mode exists to prevent.
+            if self._queueing:
+                assert self._reviews is not None and self._call_id is not None
+                existing = (lead.values or {}).get(field.key)
+                if existing is not None and existing != "" and existing == value:
+                    continue
+                self._reviews.queue(
+                    lead=lead,
+                    call_id=self._call_id,
+                    disposition_name=disposition,
+                    target_field_key=field.key,
+                    extracted_value=value,
+                    confidence=confidence,
+                )
+                reported = (
+                    f" Confidence: {float(confidence):.2f}."
+                    if confidence is not None
+                    else " Bolna reported no confidence."
+                )
+                await self._note(
+                    writer,
+                    lead,
+                    body=(
+                        f"Voice extraction '{disposition}' is awaiting review: this "
+                        f"workspace does not apply extractions to {field.label} "
+                        f"automatically.{reported}"
+                    ),
+                )
+                outcome.queued.append(disposition)
                 continue
 
             # Existing value comparison. `_apply_update`'s FieldDelta pass will
@@ -368,7 +452,12 @@ class VoiceExtractionService:
                 lead,
                 body=(
                     f"Voice extraction updated {field.label} from Bolna extraction "
-                    f"{disposition!r}. Confidence: {float(confidence):.2f}."
+                    f"{disposition!r}."
+                    + (
+                        f" Confidence: {float(confidence):.2f}."
+                        if confidence is not None
+                        else ""
+                    )
                 ),
             )
             outcome.written.append(disposition)

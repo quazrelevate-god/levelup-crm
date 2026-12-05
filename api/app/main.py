@@ -41,6 +41,7 @@ from app.routers import tally as tally_router
 from app.routers import views as views_router
 from app.routers import voice as voice_router
 from app.routers import voice_mappings as voice_mappings_router
+from app.routers import voice_review as voice_review_router
 from app.routers import work as work_router
 from app.routers import workspaces as workspaces_router
 from app.services.health import HealthService
@@ -165,6 +166,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # pre-mapping behaviour — extracted values ride along in raw_payload
     # and no lead field is rewritten.
     app.include_router(voice_mappings_router.router, prefix=tenant_prefix)
+    app.include_router(voice_review_router.router, prefix=tenant_prefix)
     # The Bolna completion webhook. Same tenant path (contract §5), but
     # API-key authenticated rather than session authenticated — the caller
     # is a service, not a member.

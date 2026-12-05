@@ -117,6 +117,18 @@ class LeadService:
         self._assignment: AssignmentEngine | None = None
         self._last_validation: Any = None
 
+    @property
+    def projection(self) -> FieldProjectionService:
+        """The caller's own projection, for services that need to ask it
+        directly rather than through a lead read.
+
+        Exposed read-only so a collaborator — the extraction review queue,
+        whose rows hold field values but are not lead objects — can filter on
+        the same definition of "may view" this service already uses, instead
+        of building a second one from the same grants.
+        """
+        return self._projection
+
     # --- setup -------------------------------------------------------------
 
     async def _load_schema(self) -> ValueValidator:

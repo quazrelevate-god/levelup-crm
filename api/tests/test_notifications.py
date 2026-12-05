@@ -131,6 +131,31 @@ class TestRendering:
         )
         assert "1 extracted value was not applied" in rendered.message
 
+    def test_a_queued_value_is_reported_apart_from_a_declined_one(self) -> None:
+        """Review mode (docs/18) is the only case producing both clauses.
+
+        They are separate sentences' worth of meaning: a queued value is
+        somebody's job, a declined one is a note on the timeline. A single
+        total would hide the actionable half.
+        """
+        rendered = render(
+            _row(NotificationKind.EXTRACTION_MISMATCH, unapplied=1, pending=3),
+            projected=_projected(),
+        )
+        assert rendered.message == (
+            f"AI extraction for {NAME} needs verification — 3 extracted values are "
+            "awaiting review, 1 extracted value was not applied automatically."
+        )
+
+    def test_a_queued_value_alone_does_not_mention_declined_ones(self) -> None:
+        rendered = render(
+            _row(NotificationKind.EXTRACTION_MISMATCH, pending=1), projected=_projected()
+        )
+        assert rendered.message == (
+            f"AI extraction for {NAME} needs verification — 1 extracted value is "
+            "awaiting review."
+        )
+
     def test_a_mismatch_with_no_count_still_reads(self) -> None:
         for context in ({}, {"unapplied": 0}, {"unapplied": "three"}):
             rendered = render(

@@ -28,7 +28,7 @@ The path for both is the one contract §5 froze:
 from __future__ import annotations
 
 import uuid
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Path, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -124,31 +124,40 @@ async def _voice_service(
 
 # --- the Bolna seam --------------------------------------------------------
 
+#: Distinguishes "no override installed" from "overridden to unconfigured".
+#: `None` cannot carry both meanings: a test that sets the attribute to `None`
+#: is saying this deployment has no Bolna credentials, and falling back to the
+#: process environment there would make the result depend on whether the
+#: machine running the suite happens to export `BOLNA_API_KEY`.
+_NO_OVERRIDE: Any = object()
+
 
 def bolna_config(request: Request) -> BolnaSettings | None:
     """Resolved Bolna configuration, or `None` when this deployment has none.
 
-    `app.state.bolna_settings` wins when present, which is how the test suite
-    supplies a configuration without an environment — the same override shape
-    `app.state.email_sender` already uses for SMTP.
+    `app.state.bolna_settings` wins whenever the attribute exists, which is how
+    the test suite supplies a configuration without an environment — the same
+    override shape `app.state.email_sender` already uses for SMTP. Setting it
+    to `None` is an override too, meaning unconfigured.
     """
-    override = getattr(request.app.state, "bolna_settings", None)
-    if isinstance(override, BolnaSettings):
-        return override
+    override = getattr(request.app.state, "bolna_settings", _NO_OVERRIDE)
+    if override is not _NO_OVERRIDE:
+        return override if isinstance(override, BolnaSettings) else None
     return bolna_settings_from(request.app.state.settings)
 
 
 def bolna_client(request: Request) -> BolnaClient | None:
     """The client, or `None` when unconfigured.
 
-    `app.state.bolna_client` wins when present. That is the seam the whole test
-    suite runs through: `RecordingBolnaClient` captures the exact `user_data`
+    `app.state.bolna_client` wins whenever the attribute exists, `None`
+    included. That is the seam the whole test suite runs through:
+    `RecordingBolnaClient` captures the exact `user_data`
     that would have gone to Bolna, so the integration is verified end to end
     without a network call or a paid minute.
     """
-    override = getattr(request.app.state, "bolna_client", None)
-    if override is not None:
-        client: BolnaClient = override
+    override = getattr(request.app.state, "bolna_client", _NO_OVERRIDE)
+    if override is not _NO_OVERRIDE:
+        client: BolnaClient | None = override
         return client
     config = bolna_config(request)
     if config is None:

@@ -74,6 +74,7 @@ EXPECTED_REVISIONS = [
     # In-app notifications (docs/17): one row per recipient per event, so
     # per-person read state has somewhere to live.
     "0017_notifications",
+    "0018_extraction_reviews",
 ]
 
 
@@ -186,6 +187,11 @@ async def test_no_enum_in_the_database_encodes_business_taxonomy(
         # cannot rename them; what any of them says about a lead is assembled
         # at read time from that workspace's own fields.
         "notification_kind",
+        # docs/18 — where one queued extraction stands: pending, accepted or
+        # rejected. These name what the *reviewer* did, which is a product
+        # concept: a workspace can neither invent a fourth state nor rename
+        # these three, and none of them is anybody's business vocabulary.
+        "extraction_review_status",
     }
 
     # And the harder check: no enum *value* anywhere names a business concept.

@@ -12,6 +12,7 @@ import {
   Activity,
   BarChart3,
   CalendarClock,
+  ClipboardCheck,
   FileSpreadsheet,
   GitBranch,
   History,
@@ -55,6 +56,8 @@ export const WORKSPACE_NAV: readonly NavLink[] = [
   { to: '/import', label: 'Import', icon: Upload },
   { to: '/templates', label: 'Templates', icon: MessageSquareText },
   { to: '/edit-report', label: 'Edit report', icon: History },
+  // Empty in auto-write mode, which is the default, so it sits last.
+  { to: '/extraction-reviews', label: 'Extraction review', icon: ClipboardCheck },
   { to: '/members', label: 'Team', icon: Users },
 ]
 

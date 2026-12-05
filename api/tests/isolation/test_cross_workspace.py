@@ -520,6 +520,102 @@ _M7_BODIES: dict[str, dict[str, object]] = {
 }
 
 
+# --- the AI voice integration (docs/06, docs/10, docs/16) -------------------
+# Not a milestone in `00-milestones.md`: the voice integration is the v2
+# differentiator CLAUDE.md names, and it hangs off M10's event bus rather than
+# extending the configuration engine. Its ids are sharper than most. A call id
+# names a recording, a transcript and whatever the agent extracted; a lead id
+# against `/voice/context` returns the whole lead as the agent was told it,
+# which is the one read in the product deliberately built to be *complete*.
+VOICE_ID_ROUTES: list[tuple[str, str]] = [
+    ("GET", "/voice/calls/{call_id}"),
+    ("GET", "/voice/context/{lead_id}"),
+    ("PUT", "/voice/context/{lead_id}/summary"),
+    ("GET", "/voice/extraction-mappings/{mapping_id}"),
+    ("PATCH", "/voice/extraction-mappings/{mapping_id}"),
+    ("DELETE", "/voice/extraction-mappings/{mapping_id}"),
+]
+
+VOICE_COLLECTION_ROUTES: list[str] = [
+    "/voice/calls",
+    "/voice/extraction-mappings",
+    "/voice/call-eligibility",
+]
+
+VOICE_COLLECTION_WRITE_ROUTES: list[tuple[str, str]] = [
+    ("POST", "/voice/calls"),
+    ("POST", "/voice/extraction-mappings"),
+    ("PUT", "/voice/call-eligibility"),
+    ("DELETE", "/voice/call-eligibility"),
+]
+
+#: Probed by name rather than by the parametrised collection test, because a
+#: bare GET is a 422 here: the lookup *is* the query parameter. Asking for
+#: another workspace's phone number is the leak worth a test of its own.
+VOICE_QUERY_ROUTES: list[str] = ["/voice/context"]
+
+#: API-key authenticated, not member authenticated, so it is probed by name
+#: alongside M10's key tests rather than with a bearer token.
+VOICE_KEY_ROUTES: list[tuple[str, str]] = [("POST", "/voice/executions")]
+
+_VOICE_BODIES: dict[str, dict[str, object]] = {
+    "/voice/context/{lead_id}/summary": {"summary": "Smuggled summary"},
+    "/voice/extraction-mappings/{mapping_id}": {"is_enabled": False},
+    "/voice/extraction-mappings": {
+        "disposition_name": "Smuggled",
+        "target_field_key": "name",
+    },
+    "/voice/call-eligibility": {"window": {"start": "09:00", "end": "20:00"}},
+}
+
+
+# --- the extraction review queue (docs/18) ----------------------------------
+# These rows hold lead field values, both the extracted one and the original,
+# so a read of them is a lead read: scoped by workspace like everything else,
+# and filtered to the fields the caller may View on top of that. The decision
+# routes are the sharper half — accepting one writes to a lead field, so a
+# foreign review id must not be a way to write into another workspace.
+REVIEW_ID_ROUTES: list[tuple[str, str]] = [
+    ("POST", "/voice/extraction-reviews/{review_id}/accept"),
+    ("POST", "/voice/extraction-reviews/{review_id}/reject"),
+]
+
+REVIEW_COLLECTION_ROUTES: list[str] = [
+    "/voice/extraction-reviews",
+    "/voice/extraction-reviews/pending-count",
+    "/voice/extraction-mode",
+]
+
+REVIEW_COLLECTION_WRITE_ROUTES: list[tuple[str, str]] = [
+    ("PUT", "/voice/extraction-mode"),
+    ("DELETE", "/voice/extraction-mode"),
+]
+
+_REVIEW_BODIES: dict[str, dict[str, object]] = {
+    "/voice/extraction-reviews/{review_id}/reject": {"reason": "Smuggled"},
+    "/voice/extraction-mode": {"mode": "review"},
+}
+
+
+# --- in-app notifications (docs/17) -----------------------------------------
+# No id route and no recipient parameter: every notification route means the
+# caller's own bell. That is itself the isolation property worth asserting —
+# there is no path here that can be pointed at somebody else's notifications,
+# in this workspace or any other.
+NOTIFICATION_COLLECTION_ROUTES: list[str] = [
+    "/notifications",
+    "/notifications/unread-count",
+]
+
+NOTIFICATION_COLLECTION_WRITE_ROUTES: list[tuple[str, str]] = [
+    ("POST", "/notifications/mark-read"),
+]
+
+_NOTIFICATION_BODIES: dict[str, dict[str, object]] = {
+    "/notifications/mark-read": {"all": True},
+}
+
+
 # --- 1. by direct id ---------------------------------------------------------
 
 
@@ -936,6 +1032,16 @@ def test_the_matrix_covers_every_workspace_scoped_route(app: FastAPI) -> None:
     declared.update(M9_ID_ROUTES)
     declared.update(("GET", route) for route in M9_COLLECTION_ROUTES)
     declared.update({("GET", "/reports/breakdown"), ("POST", "/dashboards")})
+    declared.update(VOICE_ID_ROUTES)
+    declared.update(("GET", route) for route in VOICE_COLLECTION_ROUTES)
+    declared.update(VOICE_COLLECTION_WRITE_ROUTES)
+    declared.update(("GET", route) for route in VOICE_QUERY_ROUTES)
+    declared.update(VOICE_KEY_ROUTES)
+    declared.update(REVIEW_ID_ROUTES)
+    declared.update(("GET", route) for route in REVIEW_COLLECTION_ROUTES)
+    declared.update(REVIEW_COLLECTION_WRITE_ROUTES)
+    declared.update(("GET", route) for route in NOTIFICATION_COLLECTION_ROUTES)
+    declared.update(NOTIFICATION_COLLECTION_WRITE_ROUTES)
 
     mounted: set[tuple[str, str]] = set()
     for path, operations in app.openapi()["paths"].items():

@@ -5,6 +5,7 @@ import { CustomActionsPage } from '@/routes/CustomActionsPage'
 import { DashboardPage } from '@/routes/DashboardPage'
 import { DashboardSettingsPage } from '@/routes/DashboardSettingsPage'
 import { EditReportPage } from '@/routes/EditReportPage'
+import { ExtractionReviewPage } from '@/routes/ExtractionReviewPage'
 import { FieldSettingsPage } from '@/routes/FieldSettingsPage'
 import { ImportPage } from '@/routes/ImportPage'
 import { IntegrationsPage } from '@/routes/IntegrationsPage'
@@ -56,6 +57,7 @@ export const router = createBrowserRouter([
       { path: 'tasks', element: <TasksPage /> },
       { path: 'import', element: <ImportPage /> },
       { path: 'edit-report', element: <EditReportPage /> },
+      { path: 'extraction-reviews', element: <ExtractionReviewPage /> },
       { path: 'templates', element: <TemplatesPage /> },
       { path: 'members', element: <MembersPage /> },
       // The deployment status page moved under Settings with the rest of the

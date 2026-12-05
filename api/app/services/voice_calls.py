@@ -95,6 +95,7 @@ from app.services.voice_postcall import (
     normalise_execution,
     summarize_call,
 )
+from app.services.voice_review import ReviewService
 from app.services.voice_settings import VOICE_OUTCOME_STAGES, read_outcome_stages
 from app.tenancy.session import ScopedSession
 
@@ -832,6 +833,21 @@ class VoiceCallService:
         action: Action | None = rows.scalar_one_or_none()
         return action
 
+    def _review_service(self) -> ReviewService:
+        """The extraction review queue, scoped like everything else.
+
+        Takes the caller's projection from the `LeadService` it already holds,
+        so a queued row is filtered by the same grants that govern every other
+        lead read (rule 3).
+        """
+        return ReviewService(
+            self._session,
+            workspace=self._workspace,
+            leads=self._leads,
+            projection=self._leads.projection,
+            actor_id=self._actor_id,
+        )
+
     async def _move_stage_for_outcome(
         self, lead: Lead, call: NormalizedCallResult, *, correcting: bool = False
     ) -> uuid.UUID | None:
@@ -1013,6 +1029,11 @@ class VoiceCallService:
                 leads=self._leads,
                 actor_id=self._actor_id,
                 summary_disposition=(self._config.summary_disposition if self._config else None),
+                # Always supplied, in both modes. The service decides whether
+                # to use it by reading the workspace's mode, which keeps that
+                # decision in one place rather than at each call site.
+                reviews=self._review_service(),
+                call_id=row.id,
             )
             extraction = await extractor.apply(payload, lead, extraction_writer)
 
@@ -1182,6 +1203,11 @@ class VoiceCallService:
                 leads=self._leads,
                 actor_id=self._actor_id,
                 summary_disposition=(self._config.summary_disposition if self._config else None),
+                # Always supplied, in both modes. The service decides whether
+                # to use it by reading the workspace's mode, which keeps that
+                # decision in one place rather than at each call site.
+                reviews=self._review_service(),
+                call_id=row.id,
             )
             extraction = await extractor.apply(payload, lead, extraction_writer)
 
@@ -1216,12 +1242,18 @@ class VoiceCallService:
             # "the call is done" and "the CRM would not accept what the AI
             # heard" are different jobs for different people, and only one of
             # them needs doing today.
-            if extraction.noted:
+            if extraction.noted or extraction.queued:
                 notifier.add(
                     kind=NotificationKind.EXTRACTION_MISMATCH,
                     lead=lead,
                     call_id=row.id,
-                    context={"unapplied": len(extraction.noted)},
+                    context={
+                        "unapplied": len(extraction.noted),
+                        # The review-mode half: these are waiting for a
+                        # person, which is a different job from a value the
+                        # CRM simply declined.
+                        "pending": len(extraction.queued),
+                    },
                 )
 
         row.completed_at = now

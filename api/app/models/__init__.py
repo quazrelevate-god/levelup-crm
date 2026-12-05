@@ -26,6 +26,7 @@ from app.models.enums import (
     AvailabilityStatus,
     ChangesetSource,
     DedupeMode,
+    ExtractionReviewStatus,
     ImportJobKind,
     ImportJobStatus,
     IndexedFieldStatus,
@@ -70,6 +71,7 @@ from app.models.user import PasswordResetToken, RefreshToken, User
 from app.models.view import SavedFilter, TableLayout
 from app.models.voice import VoiceCallContext, VoiceCallExecution
 from app.models.voice_mapping import VoiceExtractionMapping
+from app.models.voice_review import ExtractionReview
 from app.models.work import ImportJob, Label, LeadLabel, Task
 from app.models.workspace import (
     AvailabilityLog,
@@ -98,6 +100,8 @@ __all__ = [
     "CustomActionType",
     "Dashboard",
     "DedupeMode",
+    "ExtractionReview",
+    "ExtractionReviewStatus",
     "FieldOption",
     "ImportJob",
     "ImportJobKind",

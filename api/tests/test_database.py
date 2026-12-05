@@ -135,6 +135,29 @@ M9_TABLES = {"dashboards"}
 M11_TABLES = {"password_reset_tokens"}
 
 
+# The AI voice integration (`docs/06`, `docs/10`). Not a milestone in
+# `00-milestones.md`: it is the v2 differentiator CLAUDE.md names, and it
+# attaches to M10's event bus rather than extending the configuration engine.
+# A call execution is the durable record of one outbound attempt, a context is
+# what the agent was told, and a mapping is how an extracted answer finds a
+# field.
+VOICE_TABLES = {
+    "voice_call_executions",
+    "voice_call_contexts",
+    "voice_extraction_mappings",
+}
+
+# The extraction review queue (`docs/18`). Belongs to the voice integration
+# but landed after it, and only exists for a workspace that opts out of
+# auto-write — so it is listed apart from `VOICE_TABLES` rather than inside it.
+EXTRACTION_REVIEW_TABLES = {"voice_extraction_reviews"}
+
+# In-app notifications (`docs/17`). One row per recipient per event, because
+# per-person read state has nowhere else to live. It holds ids rather than a
+# rendered sentence, so what it says is assembled per reader.
+NOTIFICATION_TABLES = {"notifications"}
+
+
 def test_the_schema_defines_exactly_the_tables_the_landed_milestones_own() -> None:
     """No table exists before the milestone that owns it."""
     assert set(Base.metadata.tables) == (
@@ -149,6 +172,9 @@ def test_the_schema_defines_exactly_the_tables_the_landed_milestones_own() -> No
         | M10_TABLES
         | M9_TABLES
         | M11_TABLES
+        | VOICE_TABLES
+        | NOTIFICATION_TABLES
+        | EXTRACTION_REVIEW_TABLES
     )
 
 
