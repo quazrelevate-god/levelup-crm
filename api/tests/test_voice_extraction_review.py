@@ -1,4 +1,4 @@
-"""The extraction review queue — docs/18.
+"""The extraction review queue — docs/28.
 
 Two halves. The unit tests fix the mode's semantics, which are the part a
 settings typo could change silently. The integration tests drive a full
@@ -982,7 +982,7 @@ async def test_the_notification_says_how_many_are_waiting(
 async def test_a_queued_row_names_no_value_in_the_notification(
     api: AsyncClient, ws: WorkspaceFixture, bolna: RecordingBolnaClient
 ) -> None:
-    """The bell still counts rather than naming — docs/17's rule holds here."""
+    """The bell still counts rather than naming — docs/27's rule holds here."""
     await _admin(api, ws)
     key = await _api_key(api, ws)
     lead = await _lead(api, ws, name="Before")

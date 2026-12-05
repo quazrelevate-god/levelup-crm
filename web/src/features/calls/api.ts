@@ -39,6 +39,15 @@ export interface VoiceCallSummary {
   readonly created_at: string
   readonly dispatched_at: string | null
   readonly completed_at: string | null
+  /** A test call to a tester's phone, not a call this lead received. */
+  readonly is_test: boolean
+  /** Bolna recorded it; it plays through the CRM (docs/20). */
+  readonly has_recording?: boolean
+  /** `user` (the lead) or `agent`, as Bolna reports who hung up. */
+  readonly hangup_by?: string | null
+  /** The carrier's reason the call ended. */
+  readonly hangup_reason?: string | null
+  readonly ring_seconds?: number | null
 }
 
 /** One extracted item, flattened out of Bolna's grouping by the server. */
@@ -52,6 +61,8 @@ export interface Extraction {
 
 export interface VoiceCallDetail extends VoiceCallSummary {
   readonly recipient_phone: string
+  /** The calling number it went out from; null on Bolna's default number. */
+  readonly caller_phone: string | null
   readonly transcript: string | null
   readonly extracted_data: Record<string, unknown>
   /** The same extractions, flattened for display — grouped or not. */
@@ -76,9 +87,7 @@ export const callsKey = (workspaceId: string) => ['voice-calls', workspaceId] as
  * can know before the query runs, so React Query hands it the query instead.
  */
 type CallsPoll =
-  | number
-  | false
-  | ((query: { state: { data?: Page<VoiceCallSummary> } }) => number | false)
+  number | false | ((query: { state: { data?: Page<VoiceCallSummary> } }) => number | false)
 
 interface CallListOptions {
   /** Restrict to one lead — the lead panel's card always does. */

@@ -1,7 +1,7 @@
 """In-app notifications, one row per recipient (M11).
 
-Revision ID: 0017_notifications
-Revises: 0016_voice_post_call
+Revision ID: 0026_notifications
+Revises: 0025_scheduled_calls_and_waits
 
 One new table and one new enum type. Nothing existing is altered.
 
@@ -28,8 +28,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision = "0017_notifications"
-down_revision = "0016_voice_post_call"
+revision = "0026_notifications"
+down_revision = "0025_scheduled_calls_and_waits"
 branch_labels = None
 depends_on = None
 

@@ -1,7 +1,7 @@
-"""The extraction review queue (docs/18).
+"""The extraction review queue (docs/28).
 
-Revision ID: 0018_extraction_reviews
-Revises: 0017_notifications
+Revision ID: 0027_extraction_reviews
+Revises: 0026_notifications
 
 One new table and one new enum type. Nothing existing is altered, and no
 existing workspace changes behaviour: `auto_write` stays the default, and a
@@ -31,8 +31,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision = "0018_extraction_reviews"
-down_revision = "0017_notifications"
+revision = "0027_extraction_reviews"
+down_revision = "0026_notifications"
 branch_labels = None
 depends_on = None
 

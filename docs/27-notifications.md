@@ -1,7 +1,7 @@
 # In-app notifications, and live refresh
 
 **Status:** built. Gaps G1 and G4 from
-[`15-build-my-ai-agent-spec-audit.md`](15-build-my-ai-agent-spec-audit.md).
+[`25-build-my-ai-agent-spec-audit.md`](25-build-my-ai-agent-spec-audit.md).
 
 `app/models/notification.py` · `app/services/notifications.py` ·
 `app/routers/notifications.py` · `alembic .../0017_notifications` ·

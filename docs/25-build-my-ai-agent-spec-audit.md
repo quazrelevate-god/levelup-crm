@@ -62,9 +62,9 @@ behaves differently from the brief.
 | 8 | Check permitted calling window | Exists | G3 — 403 `outside_calling_window`, evaluated in the workspace timezone |
 | 9 | Bolna integration: initiate, store call id, status, completion webhook, summary, extractions | Exists | `integrations/bolna.py`, `services/voice_calls.py`, `docs/06-voice-integration-contract.md`, `docs/10-phase2-bolna-integration.md` |
 | 10 | AI summary display | Exists | `features/calls/AiCallSummaryCard.tsx`, `routes/CallDetailPage.tsx` |
-| 10 | Extraction **comparison table**, highlight mismatches, accept / edit / reject, never auto-overwrite form data, change history | Exists | G2 — the conflict is now a workspace setting. `auto_write` (the default, today's behaviour) vs `review`, which writes nothing and queues both values for a person. [`18-extraction-review.md`](18-extraction-review.md) |
+| 10 | Extraction **comparison table**, highlight mismatches, accept / edit / reject, never auto-overwrite form data, change history | Exists | G2 — the conflict is now a workspace setting. `auto_write` (the default, today's behaviour) vs `review`, which writes nothing and queues both values for a person. [`28-extraction-review.md`](28-extraction-review.md) |
 | 11 | AI Calls page / call history, multiple calls per lead, error detail | Exists | `routes/CallDetailPage.tsx`, `services/voice_history.py` |
-| 12 | Notification bell, unread count, dropdown, mark read, realtime | Exists | G1 + G4 — [`17-notifications.md`](17-notifications.md) |
+| 12 | Notification bell, unread count, dropdown, mark read, realtime | Exists | G1 + G4 — [`27-notifications.md`](27-notifications.md) |
 | 13 | Campaign source analytics (per-source leads, conversion rates) | Partial | reports engine can segment by any field once UTM fields exist (Config); a `campaign` feature flag already exists (`tenancy/features.py`) |
 | 14 | 7-table normalized schema | **Conflict** | this schema is richer: JSONB field values keyed by field id, changesets, outbox, actions timeline. The brief's tables map onto it without new DDL except notifications. |
 | 15 | RLS, server-side authz, env secrets, webhook validation, rate limiting, audit log, retention | Mostly exists | scoping + field permissions + HMAC + `pydantic-settings` + action timeline as audit trail. Rate limiting and retention policy: unverified — treat as open. |
@@ -86,7 +86,7 @@ and mark-read. No stored message: the sentence is rendered per reader from the
 projected lead, so a notification cannot name a field its reader lacks View
 on. A bulk import notifies nobody.
 
-See [`17-notifications.md`](17-notifications.md).
+See [`27-notifications.md`](27-notifications.md).
 
 ### G2 — Extraction review queue — **BUILT**
 A workspace setting: extraction `auto_write` (today's behaviour) vs `review`.
@@ -97,7 +97,7 @@ reviewer's decision is undoable on its own. `original_value` is frozen at queue
 time, so a lead edited under a pending row is reported rather than silently
 overwritten. Accepting needs Edit on the field; viewing is not enough.
 
-See [`18-extraction-review.md`](18-extraction-review.md).
+See [`28-extraction-review.md`](28-extraction-review.md).
 `app/services/voice_review.py` · `tests/test_voice_extraction_review.py`
 (48 tests) · `/extraction-reviews`, and the mode on Settings → Voice
 extraction.
@@ -108,7 +108,7 @@ field must be truthy, and "now" in the workspace timezone must fall inside a
 configured calling window. Gates the **endpoint**, not the button, and is not
 configurable by the Caller template it binds.
 
-See [`16-ai-call-eligibility.md`](16-ai-call-eligibility.md).
+See [`26-ai-call-eligibility.md`](26-ai-call-eligibility.md).
 `app/services/voice_eligibility.py` · `tests/test_voice_call_eligibility.py`
 (52 tests) · Settings → Voice extraction.
 
@@ -116,7 +116,7 @@ See [`16-ai-call-eligibility.md`](16-ai-call-eligibility.md).
 Unread count polls every 30s, lead list every 60s, neither in a background
 tab. Plus `?lead=` deep links, so a notification can open its lead.
 
-See [`17-notifications.md`](17-notifications.md) §5.
+See [`27-notifications.md`](27-notifications.md) §5.
 
 ### C1 — Workspace configuration (no code)
 Create the Build My AI Agent workspace and, through the settings UI/API:

@@ -83,7 +83,7 @@ LEAD_FIELDS: list[dict[str, Any]] = [
             "The lead agreed to be contacted. The call-eligibility gate reads "
             "this field; a lead without it is not called. The label matches "
             "the Tally question exactly — see the label contract in "
-            "docs/15-build-my-ai-agent-spec-audit.md."
+            "docs/25-build-my-ai-agent-spec-audit.md."
         ),
     },
     {
@@ -100,7 +100,7 @@ LEAD_FIELDS: list[dict[str, Any]] = [
     # Campaign attribution. The Tally translator matches an answer to a lead
     # field by its *label*, so the Tally form's hidden-field names have to
     # match these labels. See "The Tally label contract" in
-    # docs/15-build-my-ai-agent-spec-audit.md.
+    # docs/25-build-my-ai-agent-spec-audit.md.
     {
         "label": "UTM Source",
         "field_type": "TEXT",
@@ -133,7 +133,7 @@ DISPOSITIONS: list[str] = [
 ]
 
 #: The label of the field above that records calling consent, and the hours AI
-#: calls are permitted — the gate in `docs/16-ai-call-eligibility.md`. Hours are
+#: calls are permitted — the gate in `docs/26-ai-call-eligibility.md`. Hours are
 #: read in the *workspace's* timezone, and `weekdays` is Monday-0.
 #:
 #: The brief says only "permitted calling window", so these hours are a

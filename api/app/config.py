@@ -8,6 +8,7 @@ country code, timezone, currency and taxonomy are database rows, not env vars.
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from functools import lru_cache
 from typing import Annotated, Literal
 
@@ -147,6 +148,11 @@ class Settings(BaseSettings):
     #: check is off, which is correct behind a proxy that rewrites the peer
     #: address and wrong on a directly exposed host.
     bolna_webhook_allowed_ips: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    #: Emails of the platform operator — whoever sells this deployment (docs/16).
+    #: Only they may create workspaces, change a workspace's seat limit or switch
+    #: its paid feature modules. Comma-separated or a JSON list; empty means
+    #: nobody can, which is the safe default.
+    platform_operator_emails: Annotated[list[str], NoDecode] = Field(default_factory=list)
     #: Match an incoming call to a lead by its phone number when the payload
     #: carries no `crm_lead_id` and the CRM did not place the call. Required for
     #: inbound calls and for any call started from Bolna's own dashboard.
@@ -156,6 +162,31 @@ class Settings(BaseSettings):
     #: than inventing a customer record. Only honoured when the workspace's
     #: identity field is its phone field; goes through the one create path.
     bolna_create_missing_leads: bool = False
+    #: When AI calls may be placed, as `HH:MM-HH:MM` in each **workspace's own
+    #: timezone** (rule 10). India's telemarketing rules allow commercial calls
+    #: between 09:00 and 21:00, so that is the default. A call requested outside
+    #: the window is refused before anything is written or sent. Empty disables
+    #: the check, which only a test suite should do.
+    voice_calling_hours: str = "09:00-21:00"
+    #: How many queued AI calls may be going at once, across every company —
+    #: they share one Bolna account (docs/23). A bulk AI call queues the rest;
+    #: the worker starts the next as each one ends. Bolna refuses calls over
+    #: the account's own concurrency limit (10 on the current plan), so this
+    #: must not exceed it.
+    voice_max_parallel_calls: int = Field(default=10, ge=1, le=50)
+    #: What a client pays per calling number per 30 days, in the workspace's
+    #: currency, charged from the wallet (docs/16). About $10 against Bolna's $5.
+    #: Applies to new requests; a number already rented keeps its price.
+    voice_number_monthly_price: Decimal = Decimal("850.00")
+    #: A company whose wallet is below this shows as "low balance" in the
+    #: operator console (docs/19). In the company's own currency.
+    operator_low_balance: Decimal = Decimal("500.00")
+    #: Hosts a call recording may be fetched from (docs/20). Bolna serves the
+    #: link and redirects to its S3 storage, which is allowed separately.
+    voice_recording_hosts: tuple[str, ...] = ("api.bolna.ai",)
+    #: This API's public address, for webhooks the CRM registers itself (Calendly).
+    #: Unset: read from the request, through the proxy's X-Forwarded headers.
+    public_api_url: str | None = None
 
     #: Base URL of the LevelUp Learning knowledge base, e.g.
     #: https://kb-production.up.railway.app. When set, the voice trigger reads
@@ -181,6 +212,10 @@ class Settings(BaseSettings):
     #: A schedule that has not run in this long is caught up once, not once per
     #: missed occurrence — nobody wants 300 backdated reports after an outage.
     scheduler_max_catchup_hours: int = 24
+    #: An outbox event older than this is marked DEAD instead of sent (docs/21):
+    #: after an outage with no worker, a flood of days-old webhooks is worse
+    #: than none. An operator can still redrive any of them by hand.
+    outbox_max_age_hours: int = 48
 
     @field_validator("bolna_webhook_allowed_ips", mode="before")
     @classmethod
@@ -197,6 +232,28 @@ class Settings(BaseSettings):
             return value
         text = value.strip()
         return json.loads(text) if text else []
+
+    @field_validator("platform_operator_emails", mode="before")
+    @classmethod
+    def _parse_operator_emails(cls, value: object) -> object:
+        """`a@x.com,b@y.com`, a JSON list, or empty for nobody."""
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            return json.loads(text)
+        return [part.strip() for part in text.split(",") if part.strip()]
+
+    @field_validator("voice_calling_hours")
+    @classmethod
+    def _check_calling_hours(cls, value: str) -> str:
+        """`HH:MM-HH:MM` or empty. A typo fails at boot, not on a lead's phone."""
+        from app.services.voice_hours import parse_calling_hours
+
+        parse_calling_hours(value)  # raises ValueError with the reason
+        return value.strip()
 
     @field_validator("database_url")
     @classmethod

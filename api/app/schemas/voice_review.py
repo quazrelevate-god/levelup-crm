@@ -1,4 +1,4 @@
-"""Request and response models for the extraction review queue (docs/18)."""
+"""Request and response models for the extraction review queue (docs/28)."""
 
 from __future__ import annotations
 

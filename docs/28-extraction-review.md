@@ -1,7 +1,7 @@
 # Extraction review
 
 **Status:** built. Gap G2 from
-[`15-build-my-ai-agent-spec-audit.md`](15-build-my-ai-agent-spec-audit.md).
+[`25-build-my-ai-agent-spec-audit.md`](25-build-my-ai-agent-spec-audit.md).
 
 `app/models/voice_review.py` · `app/services/voice_review.py` ·
 `app/routers/voice_review.py` · `app/schemas/voice_review.py` ·

@@ -1,5 +1,5 @@
 /**
- * The notification bell's queries (docs/17).
+ * The notification bell's queries (docs/27).
  *
  * Two queries with deliberately different costs. The badge count is polled;
  * the list is not fetched until the dropdown opens. That split exists on the

@@ -482,6 +482,12 @@ M10_COLLECTION_ROUTES: list[str] = [
     "/settings/intake-log",
 ]
 
+# docs/14 — the wallet. Read-only for members; their isolation (404 for another
+# workspace's wallet, no foreign figures in a statement) is asserted in
+# `tests/test_wallet.py::test_another_workspaces_wallet_is_a_404_and_never_leaks`,
+# where the wallets those checks need are set up.
+WALLET_COLLECTION_ROUTES: list[str] = ["/wallet", "/wallet/transactions"]
+
 M10_COLLECTION_WRITE_ROUTES: list[tuple[str, str]] = [
     ("POST", "/settings/api-keys"),
     ("POST", "/settings/webhooks"),
@@ -498,6 +504,106 @@ _M10_BODIES: dict[str, dict[str, object]] = {
         "name": "Smuggled",
         "permission_template_id": "00000000-0000-4000-8000-000000000001",
     },
+}
+
+# Voice — the CRM side of the Bolna integration (docs/09-13). Not an M-numbered
+# milestone, and missing from this matrix until the coverage guard below caught
+# it. A call row holds a transcript of a customer talking, so a leaked call id
+# is a leaked conversation. The probes live in `test_cross_workspace_voice.py`.
+VOICE_ID_ROUTES: list[tuple[str, str]] = [
+    ("GET", "/voice/context/{lead_id}"),
+    ("PUT", "/voice/context/{lead_id}/summary"),
+    # docs/15: approving a lead for AI calling decides who gets dialled.
+    ("PUT", "/voice/approvals/{lead_id}"),
+    # docs/16: fulfilling or cancelling another workspace's number request.
+    ("POST", "/voice/number-requests/{request_id}/fulfil"),
+    ("POST", "/voice/number-requests/{request_id}/cancel"),
+    ("GET", "/voice/calls/{call_id}"),
+    # docs/20: another workspace's call recording.
+    ("GET", "/voice/calls/{call_id}/recording"),
+    # docs/22: cancelling another workspace's scheduled AI call.
+    ("DELETE", "/voice/scheduled-calls/{scheduled_id}"),
+    ("GET", "/voice/extraction-mappings/{mapping_id}"),
+    ("PATCH", "/voice/extraction-mappings/{mapping_id}"),
+    ("DELETE", "/voice/extraction-mappings/{mapping_id}"),
+]
+
+VOICE_COLLECTION_ROUTES: list[str] = [
+    "/voice/calls",
+    # docs/22: AI calls waiting to be placed.
+    "/voice/scheduled-calls",
+    "/voice/extraction-mappings",
+    "/voice/number-requests",
+    # docs/26: which field records consent, and the hours calls may run.
+    "/voice/call-eligibility",
+]
+
+#: `POST /voice/calls` takes its lead by reference (an id or a phone number) in
+#: the body, so it is probed both under B's path and with B's lead aimed at A.
+VOICE_COLLECTION_WRITE_ROUTES: list[tuple[str, str]] = [
+    ("POST", "/voice/calls"),
+    # docs/15: what a call would send, built for one lead. Takes the lead by
+    # reference exactly like placing a call, so it is probed the same way.
+    ("POST", "/voice/calls/preview"),
+    ("POST", "/voice/extraction-mappings"),
+    # docs/16: setting another workspace's calling numbers.
+    ("PUT", "/voice/calling-numbers"),
+    # docs/16: requesting a number on another workspace's wallet.
+    ("POST", "/voice/number-requests"),
+    # docs/22: scheduling a call on another workspace's lead, and its setting.
+    ("POST", "/voice/scheduled-calls"),
+    # docs/23: a bulk AI call on another workspace's leads, and stopping one.
+    ("POST", "/voice/scheduled-calls/bulk"),
+    ("POST", "/voice/scheduled-calls/bulk/stop"),
+    ("PUT", "/settings/voice-auto-callback"),
+    # docs/26: pointing another workspace's consent gate at a field, or
+    # switching the gate off entirely.
+    ("PUT", "/voice/call-eligibility"),
+    ("DELETE", "/voice/call-eligibility"),
+]
+
+#: docs/15: the variable catalogue — the workspace's own field names plus the
+#: reserved ones. No ids to leak, but another workspace's field names would be.
+VOICE_CATALOGUE_ROUTES: list[tuple[str, str]] = [
+    ("GET", "/voice/variables"),
+    # docs/16: which numbers this workspace calls from.
+    ("GET", "/voice/calling-numbers"),
+    # docs/22: whether callbacks are booked automatically.
+    ("GET", "/settings/voice-auto-callback"),
+    # docs/23: how far another workspace's bulk AI call has got.
+    ("GET", "/voice/scheduled-calls/bulk"),
+]
+
+#: A lookup by natural key rather than id: B's phone number, asked of A.
+VOICE_LOOKUP_ROUTES: list[tuple[str, str]] = [("GET", "/voice/context")]
+
+#: The completion webhook. Authenticated by an API key rather than a member,
+#: so its probes are a key from the wrong workspace and a payload naming
+#: another workspace's execution or lead.
+VOICE_MACHINE_ROUTES: list[tuple[str, str]] = [("POST", "/voice/executions")]
+
+_VOICE_BODIES: dict[str, dict[str, object]] = {
+    "/voice/approvals/{lead_id}": {"approved": True},
+    "/voice/calling-numbers": {"numbers": ["+919000000999"]},
+    "/voice/number-requests": {"region": "Smuggled"},
+    "/voice/scheduled-calls": {
+        "lead_id": "00000000-0000-4000-8000-000000000001",
+        "due_at": "2030-01-01T10:00:00+05:30",
+    },
+    "/settings/voice-auto-callback": {"enabled": False, "field_key": None},
+    "/voice/scheduled-calls/bulk": {"lead_ids": ["00000000-0000-4000-8000-000000000001"]},
+    "/voice/scheduled-calls/bulk/stop": {},
+    "/voice/number-requests/{request_id}/fulfil": {"phone_number": "+919000000998"},
+    "/voice/context/{lead_id}/summary": {
+        "summary": "Smuggled by an outsider.",
+        "external_id": "smuggled-1",
+    },
+    "/voice/extraction-mappings/{mapping_id}": {"min_confidence": 0.1},
+    "/voice/extraction-mappings": {
+        "disposition_name": "Smuggled",
+        "target_field_key": "name",
+    },
+    "/voice/call-eligibility": {"window": {"start": "09:00", "end": "20:00"}},
 }
 
 _M7_BODIES: dict[str, dict[str, object]] = {
@@ -520,56 +626,7 @@ _M7_BODIES: dict[str, dict[str, object]] = {
 }
 
 
-# --- the AI voice integration (docs/06, docs/10, docs/16) -------------------
-# Not a milestone in `00-milestones.md`: the voice integration is the v2
-# differentiator CLAUDE.md names, and it hangs off M10's event bus rather than
-# extending the configuration engine. Its ids are sharper than most. A call id
-# names a recording, a transcript and whatever the agent extracted; a lead id
-# against `/voice/context` returns the whole lead as the agent was told it,
-# which is the one read in the product deliberately built to be *complete*.
-VOICE_ID_ROUTES: list[tuple[str, str]] = [
-    ("GET", "/voice/calls/{call_id}"),
-    ("GET", "/voice/context/{lead_id}"),
-    ("PUT", "/voice/context/{lead_id}/summary"),
-    ("GET", "/voice/extraction-mappings/{mapping_id}"),
-    ("PATCH", "/voice/extraction-mappings/{mapping_id}"),
-    ("DELETE", "/voice/extraction-mappings/{mapping_id}"),
-]
-
-VOICE_COLLECTION_ROUTES: list[str] = [
-    "/voice/calls",
-    "/voice/extraction-mappings",
-    "/voice/call-eligibility",
-]
-
-VOICE_COLLECTION_WRITE_ROUTES: list[tuple[str, str]] = [
-    ("POST", "/voice/calls"),
-    ("POST", "/voice/extraction-mappings"),
-    ("PUT", "/voice/call-eligibility"),
-    ("DELETE", "/voice/call-eligibility"),
-]
-
-#: Probed by name rather than by the parametrised collection test, because a
-#: bare GET is a 422 here: the lookup *is* the query parameter. Asking for
-#: another workspace's phone number is the leak worth a test of its own.
-VOICE_QUERY_ROUTES: list[str] = ["/voice/context"]
-
-#: API-key authenticated, not member authenticated, so it is probed by name
-#: alongside M10's key tests rather than with a bearer token.
-VOICE_KEY_ROUTES: list[tuple[str, str]] = [("POST", "/voice/executions")]
-
-_VOICE_BODIES: dict[str, dict[str, object]] = {
-    "/voice/context/{lead_id}/summary": {"summary": "Smuggled summary"},
-    "/voice/extraction-mappings/{mapping_id}": {"is_enabled": False},
-    "/voice/extraction-mappings": {
-        "disposition_name": "Smuggled",
-        "target_field_key": "name",
-    },
-    "/voice/call-eligibility": {"window": {"start": "09:00", "end": "20:00"}},
-}
-
-
-# --- the extraction review queue (docs/18) ----------------------------------
+# --- the extraction review queue (docs/28) ----------------------------------
 # These rows hold lead field values, both the extracted one and the original,
 # so a read of them is a lead read: scoped by workspace like everything else,
 # and filtered to the fields the caller may View on top of that. The decision
@@ -597,7 +654,7 @@ _REVIEW_BODIES: dict[str, dict[str, object]] = {
 }
 
 
-# --- in-app notifications (docs/17) -----------------------------------------
+# --- in-app notifications (docs/27) -----------------------------------------
 # No id route and no recipient parameter: every notification route means the
 # caller's own bell. That is itself the isolation property worth asserting —
 # there is no path here that can be pointed at somebody else's notifications,
@@ -974,6 +1031,46 @@ async def test_pagination_offset_cannot_walk_into_another_workspace(
 # --- 4. the matrix stays complete -------------------------------------------
 
 
+# Call facts (docs/17). A fact set decides what the voice agent tells a lead,
+# so a leaked id would let one workspace put words in another's calls. The
+# probes live in `test_cross_workspace_call_facts.py`.
+CALL_FACT_ID_ROUTES: list[tuple[str, str]] = [
+    ("PATCH", "/settings/call-facts/{fact_set_id}"),
+    ("DELETE", "/settings/call-facts/{fact_set_id}"),
+]
+CALL_FACT_COLLECTION_ROUTES: list[str] = ["/settings/call-facts"]
+CALL_FACT_COLLECTION_WRITE_ROUTES: list[tuple[str, str]] = [("POST", "/settings/call-facts")]
+
+
+# Connected apps and workflows (docs/18). A workflow changes leads with the
+# workspace's own authority and an app's event log holds customers' payments,
+# so a leaked id would let one workspace read or rewire another's money flow.
+# The probes live in `test_cross_workspace_automation.py`.
+WORKFLOW_ID_ROUTES: list[tuple[str, str]] = [
+    ("GET", "/workflows/{workflow_id}"),
+    ("PATCH", "/workflows/{workflow_id}"),
+    ("DELETE", "/workflows/{workflow_id}"),
+    ("POST", "/workflows/{workflow_id}/test"),
+    ("GET", "/workflows/{workflow_id}/runs"),
+]
+AUTOMATION_COLLECTION_ROUTES: list[str] = [
+    "/workflows",
+    "/apps",
+    "/apps/{provider}/events",
+    "/automation/catalogue",
+    "/settings/voice-never-call",
+]
+AUTOMATION_COLLECTION_WRITE_ROUTES: list[tuple[str, str]] = [
+    ("POST", "/workflows"),
+    ("POST", "/apps/{provider}/connect"),
+    ("PATCH", "/apps/{provider}"),
+    ("POST", "/apps/{provider}/rotate-url"),
+    ("POST", "/apps/calendly/setup"),
+    ("POST", "/apps/whatsapp/test"),
+    ("PUT", "/settings/voice-never-call"),
+]
+
+
 def test_the_matrix_covers_every_workspace_scoped_route(app: FastAPI) -> None:
     """Every tenant-scoped operation appears in one of the route lists above.
 
@@ -987,6 +1084,12 @@ def test_the_matrix_covers_every_workspace_scoped_route(app: FastAPI) -> None:
     after an audit.
     """
     declared: set[tuple[str, str]] = set()
+    declared.update(CALL_FACT_ID_ROUTES)
+    declared.update(("GET", route) for route in CALL_FACT_COLLECTION_ROUTES)
+    declared.update(CALL_FACT_COLLECTION_WRITE_ROUTES)
+    declared.update(WORKFLOW_ID_ROUTES)
+    declared.update(("GET", route) for route in AUTOMATION_COLLECTION_ROUTES)
+    declared.update(AUTOMATION_COLLECTION_WRITE_ROUTES)
     declared.update(M1_MEMBERSHIP_ROUTES)
     declared.update(("GET", route) for route in M1_COLLECTION_ROUTES)
     declared.update(M1_COLLECTION_WRITE_ROUTES)
@@ -1035,8 +1138,10 @@ def test_the_matrix_covers_every_workspace_scoped_route(app: FastAPI) -> None:
     declared.update(VOICE_ID_ROUTES)
     declared.update(("GET", route) for route in VOICE_COLLECTION_ROUTES)
     declared.update(VOICE_COLLECTION_WRITE_ROUTES)
-    declared.update(("GET", route) for route in VOICE_QUERY_ROUTES)
-    declared.update(VOICE_KEY_ROUTES)
+    declared.update(VOICE_LOOKUP_ROUTES)
+    declared.update(VOICE_MACHINE_ROUTES)
+    declared.update(VOICE_CATALOGUE_ROUTES)
+    declared.update(("GET", route) for route in WALLET_COLLECTION_ROUTES)
     declared.update(REVIEW_ID_ROUTES)
     declared.update(("GET", route) for route in REVIEW_COLLECTION_ROUTES)
     declared.update(REVIEW_COLLECTION_WRITE_ROUTES)

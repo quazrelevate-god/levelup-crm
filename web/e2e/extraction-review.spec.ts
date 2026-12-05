@@ -3,7 +3,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { extractionReview, stubApi, type StubOptions } from './fixtures/api'
 
 /**
- * The extraction review queue (docs/18).
+ * The extraction review queue (docs/28).
  *
  * What these cover is the promise the brief made: the AI never silently
  * overwrites a value a person entered. So the assertions are about what the

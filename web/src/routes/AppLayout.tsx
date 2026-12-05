@@ -1,12 +1,20 @@
 import { useEffect, useState } from 'react'
 import { Link, Navigate, Outlet, useLocation } from 'react-router-dom'
-import { Menu, Settings2, X } from 'lucide-react'
+import { Crown, Menu, Settings2, X } from 'lucide-react'
 
+import { MarbiMark, MarbiWordmark } from '@/components/brand/MarbiLogo'
 import { Button } from '@/components/ui/button'
 import { useAuth } from '@/features/auth/context'
 import { NotificationBell } from '@/features/notifications/NotificationBell'
 import { ThemeToggle } from '@/features/theme/ThemeToggle'
-import { PRIMARY_NAV, WORKSPACE_NAV, isActive, type NavLink as NavLinkSpec } from '@/routes/nav'
+import { WalletBadge } from '@/features/wallet/WalletBadge'
+import {
+  AUTOMATE_NAV,
+  PRIMARY_NAV,
+  WORKSPACE_NAV,
+  isActive,
+  type NavLink as NavLinkSpec,
+} from '@/routes/nav'
 import { cn } from '@/lib/utils'
 
 /**
@@ -54,7 +62,8 @@ function NavItem({
 }
 
 export function AppLayout() {
-  const { status, user, activeMembership, activeWorkspaceId, memberships, logout } = useAuth()
+  const { status, user, activeMembership, activeWorkspaceId, memberships, logout, isOperator } =
+    useAuth()
   const location = useLocation()
   const [drawerOpen, setDrawerOpen] = useState(false)
 
@@ -82,13 +91,10 @@ export function AppLayout() {
 
   const railContents = (
     <div className="flex h-full flex-col overflow-hidden py-3">
-      <div className="mb-2 flex h-12 items-center px-[18px]">
-        <img
-          src="/logo.png"
-          alt=""
-          aria-hidden="true"
-          className="size-8 shrink-0 rounded-full object-cover"
-        />
+      <div className="mb-2 flex h-12 items-center gap-2.5 px-[18px]">
+        <MarbiMark className="size-8" />
+        {/* Fades in with the nav labels as the rail widens. */}
+        <MarbiWordmark className="text-[1.375rem] opacity-0 transition-opacity duration-200 group-focus-within/rail:opacity-100 group-hover/rail:opacity-100" />
       </div>
 
       <div className="flex flex-col gap-0.5">
@@ -107,6 +113,20 @@ export function AppLayout() {
       </p>
       <div className="flex flex-col gap-0.5">
         {WORKSPACE_NAV.map((link) => (
+          <NavItem
+            key={link.to}
+            link={link}
+            active={isActive(location.pathname, link.to)}
+            onNavigate={close}
+          />
+        ))}
+      </div>
+
+      <p className="text-muted-foreground/70 truncate px-[22px] pt-5 pb-1.5 text-[0.6875rem] font-semibold tracking-wider uppercase opacity-0 transition-opacity duration-200 group-focus-within/rail:opacity-100 group-hover/rail:opacity-100">
+        Automate
+      </p>
+      <div className="flex flex-col gap-0.5">
+        {AUTOMATE_NAV.map((link) => (
           <NavItem
             key={link.to}
             link={link}
@@ -181,7 +201,7 @@ export function AppLayout() {
       ) : null}
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-14 shrink-0 items-center justify-between gap-3 px-4">
+        <header className="relative z-40 flex h-14 shrink-0 items-center justify-between gap-3 px-4">
           <div className="flex min-w-0 items-center gap-2">
             <Button
               variant="ghost"
@@ -192,12 +212,7 @@ export function AppLayout() {
             >
               <Menu aria-hidden="true" />
             </Button>
-            <img
-              src="/logo.png"
-              alt=""
-              aria-hidden="true"
-              className="size-7 shrink-0 rounded-full object-cover lg:hidden"
-            />
+            <MarbiMark className="size-7 lg:hidden" />
             <span className="min-w-0">
               <span className="block truncate text-sm font-semibold">{workspaceName}</span>
               <span className="text-muted-foreground hidden truncate text-xs sm:block">
@@ -207,11 +222,19 @@ export function AppLayout() {
           </div>
 
           <div className="flex items-center gap-1.5">
+            <WalletBadge workspaceId={activeWorkspaceId} />
             <span className="text-muted-foreground hidden max-w-[24ch] truncate text-sm sm:inline">
               {user?.email}
             </span>
             <NotificationBell workspaceId={activeWorkspaceId} />
             <ThemeToggle />
+            {isOperator ? (
+              <Button variant="outline" size="sm" asChild>
+                <Link to="/operator">
+                  <Crown aria-hidden="true" /> Operator console
+                </Link>
+              </Button>
+            ) : null}
             {memberships.length > 1 ? (
               <Button variant="outline" size="sm" asChild>
                 <Link to="/workspaces">Switch workspace</Link>
@@ -223,6 +246,17 @@ export function AppLayout() {
           </div>
         </header>
 
+        {activeMembership.is_support ? (
+          // The operator inside a client's CRM to help (docs/19). Always said,
+          // so nobody mistakes support access for a member of the company.
+          <div className="mx-4 mt-3 flex flex-wrap items-center gap-2 rounded-xl bg-amber-400 px-4 py-2 text-sm font-medium text-slate-900">
+            <Crown aria-hidden="true" className="size-4" />
+            You are inside {workspaceName} as operator support (Root, no seat used).
+            <Link to="/operator" className="ml-auto underline">
+              Back to the operator console
+            </Link>
+          </div>
+        ) : null}
         {/* The even margin on all four sides. */}
         <main className="min-h-0 flex-1 p-4">
           <div className="bg-card border-border/60 shadow-e3 h-full overflow-y-auto rounded-2xl border px-6 py-6 sm:px-8">

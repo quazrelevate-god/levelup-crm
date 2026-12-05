@@ -17,6 +17,7 @@
 import { Link, useParams } from 'react-router-dom'
 
 import { Badge } from '@/components/ui/badge'
+import { CallEnding, CallRecording } from '@/features/calls/CallRecording'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { useAuth } from '@/features/auth/context'
 import { useVoiceCall, type VoiceCallDetail } from '@/features/calls/api'
@@ -63,6 +64,7 @@ function Facts({ call }: { readonly call: VoiceCallDetail }) {
     ['Bolna execution ID', toDisplayStringOr(call.execution_id)],
     ['Agent ID', toDisplayStringOr(call.agent_id)],
     ['Recipient phone', call.recipient_phone],
+    ['Called from', call.caller_phone ?? "Bolna's default number"],
     ['Status', `${formatCallStatus(call.bolna_status ?? call.status)} (${call.status})`],
     ['Duration', `${call.duration_seconds ?? 0} seconds`],
     ['Started at', formatCallMoment(call.dispatched_at ?? call.created_at)],
@@ -155,6 +157,16 @@ export function CallDetailPage() {
           </Link>
         </div>
       </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Recording</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-2">
+          <CallRecording workspaceId={workspaceId} call={detail} />
+          <CallEnding call={detail} />
+        </CardContent>
+      </Card>
 
       <Card>
         <CardHeader>

@@ -38,6 +38,7 @@ import { PageHeader, Toolbar } from '@/components/ui/page-header'
 import { Dialog } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { cn } from '@/lib/utils'
 import { Select } from '@/components/ui/select'
 import { useAuth } from '@/features/auth/context'
 import { useFieldTypes, useIndexedFields, useLeadFields } from '@/features/fields/api'
@@ -51,6 +52,7 @@ import {
   useTableLayout,
 } from '@/features/filters/api'
 import { FilterBuilder } from '@/features/filters/FilterBuilder'
+import { BulkAiCall } from '@/features/calls/BulkAiCall'
 import { useCreateLead, useLead, useMessageTemplates } from '@/features/leads/api'
 import { ColumnPicker } from '@/features/leads/ColumnPicker'
 import { LeadDetail } from '@/features/leads/LeadDetail'
@@ -257,22 +259,46 @@ export function LeadsPage() {
         }
       />
 
-      <Toolbar>
-        <Select
-          aria-label="Saved filter"
-          className="w-52"
-          value={activeFilterId ?? ''}
-          onChange={(event) => applySavedFilter(event.target.value)}
+      {/* Saved views as one-click tabs. A view is a named, saved filter:
+          build it under Filters, then "Save as filter". */}
+      <nav aria-label="Saved views" className="flex flex-wrap items-center gap-2">
+        {[{ id: '', name: 'All leads', visibility: null }, ...(savedFilters.data ?? [])].map(
+          (view) => {
+            const active = (activeFilterId ?? '') === view.id
+            return (
+              <button
+                key={view.id || 'all'}
+                type="button"
+                aria-pressed={active}
+                onClick={() => applySavedFilter(view.id)}
+                className={cn(
+                  'h-8 rounded-full border px-3.5 text-sm transition-colors',
+                  active
+                    ? 'bg-primary text-primary-foreground border-transparent'
+                    : 'border-border/70 text-muted-foreground hover:bg-accent hover:text-foreground',
+                )}
+              >
+                {view.name}
+                {view.visibility === 'SHARED' ? (
+                  <span className="ml-1.5 text-xs opacity-70">shared</span>
+                ) : null}
+                {view.visibility === 'ROLE' ? (
+                  <span className="ml-1.5 text-xs opacity-70">role</span>
+                ) : null}
+              </button>
+            )
+          },
+        )}
+        <button
+          type="button"
+          onClick={() => setBuilderOpen(true)}
+          className="text-muted-foreground hover:text-foreground h-8 rounded-full border border-dashed px-3.5 text-sm transition-colors"
         >
-          <option value="">All leads</option>
-          {(savedFilters.data ?? []).map((saved) => (
-            <option key={saved.id} value={saved.id}>
-              {saved.name}
-              {saved.visibility === 'SHARED' ? ' (shared)' : ''}
-              {saved.visibility === 'ROLE' ? ' (role)' : ''}
-            </option>
-          ))}
-        </Select>
+          + Save view
+        </button>
+      </nav>
+
+      <Toolbar>
         <Input
           className="max-w-56"
           placeholder="Search by identifier"
@@ -387,40 +413,52 @@ export function LeadsPage() {
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <QuickFilterBar stages={allStages} value={quick} onChange={setQuick} />
-        {selectedIds.size > 0 ? (
-          <div className="flex items-center gap-2">
-            <span className="text-sm">
-              {selectedIds.size} selected
-              <button
-                type="button"
-                className="text-muted-foreground hover:text-foreground ml-2 underline"
-                onClick={() => setSelectedIds(new Set())}
+        <div className="flex flex-wrap items-center gap-2">
+          {selectedIds.size > 0 ? (
+            <>
+              <span className="text-sm">
+                {selectedIds.size} selected
+                <button
+                  type="button"
+                  className="text-muted-foreground hover:text-foreground ml-2 underline"
+                  onClick={() => setSelectedIds(new Set())}
+                >
+                  clear
+                </button>
+              </span>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setBulkError(null)
+                  setNotice(null)
+                  setBulkOpen(true)
+                }}
               >
-                clear
-              </button>
-            </span>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setBulkError(null)
-                setNotice(null)
-                setBulkOpen(true)
-              }}
-            >
-              Edit {selectedIds.size}
-            </Button>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setDistributeError(null)
-                setNotice(null)
-                setDistributeOpen(true)
-              }}
-            >
-              Distribute {selectedIds.size}
-            </Button>
-          </div>
-        ) : null}
+                Edit {selectedIds.size}
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setDistributeError(null)
+                  setNotice(null)
+                  setDistributeOpen(true)
+                }}
+              >
+                Distribute {selectedIds.size}
+              </Button>
+            </>
+          ) : null}
+          <BulkAiCall
+            workspaceId={workspaceId}
+            selectedIds={selectedIds}
+            onQueued={(text) => {
+              setSelectedIds(new Set())
+              setError(null)
+              setNotice(text)
+            }}
+            onNotice={setNotice}
+          />
+        </div>
       </div>
 
       <Card>

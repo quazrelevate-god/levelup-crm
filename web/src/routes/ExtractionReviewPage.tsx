@@ -1,5 +1,5 @@
 /**
- * Extraction review — the queue (docs/18).
+ * Extraction review — the queue (docs/28).
  *
  * Its own route rather than a panel inside Settings, which is the one layout
  * decision here worth justifying. Settings is admin-only: reaching the voice

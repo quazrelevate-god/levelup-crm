@@ -18,6 +18,9 @@ from app.models.assignment import (
     SalesGroupMember,
     ScheduledReport,
 )
+from app.models.automation import AppConnection, AppEvent, Workflow, WorkflowRun
+from app.models.billing import VoiceNumberRequest, Wallet, WalletTransaction
+from app.models.call_facts import CallFactSet
 from app.models.dashboard import Dashboard
 from app.models.enums import (
     ActionDirection,
@@ -41,6 +44,7 @@ from app.models.enums import (
     SystemActionKind,
     TemplateChannel,
     VoiceCallStatus,
+    WalletTransactionKind,
 )
 from app.models.field import (
     ActionField,
@@ -65,11 +69,12 @@ from app.models.lead import (
 )
 from app.models.mixins import Base, TenantModel, TimestampMixin
 from app.models.notification import Notification
+from app.models.operator import OperatorAction
 from app.models.permission import TemplateFieldGrant, TemplateLeadView
 from app.models.pipeline import CallDisposition, LostReason, Stage
 from app.models.user import PasswordResetToken, RefreshToken, User
 from app.models.view import SavedFilter, TableLayout
-from app.models.voice import VoiceCallContext, VoiceCallExecution
+from app.models.voice import VoiceCallContext, VoiceCallExecution, VoiceScheduledCall
 from app.models.voice_mapping import VoiceExtractionMapping
 from app.models.voice_review import ExtractionReview
 from app.models.work import ImportJob, Label, LeadLabel, Task
@@ -88,6 +93,8 @@ __all__ = [
     "ActionFieldOption",
     "ActionFieldType",
     "ApiKey",
+    "AppConnection",
+    "AppEvent",
     "AssignmentCursor",
     "AssignmentRule",
     "AssignmentStrategy",
@@ -95,6 +102,7 @@ __all__ = [
     "AvailabilityStatus",
     "Base",
     "CallDisposition",
+    "CallFactSet",
     "Changeset",
     "ChangesetSource",
     "CustomActionType",
@@ -120,6 +128,7 @@ __all__ = [
     "MessageTemplate",
     "Notification",
     "NotificationKind",
+    "OperatorAction",
     "OutboxEvent",
     "OutboxStatus",
     "PasswordResetToken",
@@ -147,6 +156,13 @@ __all__ = [
     "VoiceCallExecution",
     "VoiceCallStatus",
     "VoiceExtractionMapping",
+    "VoiceNumberRequest",
+    "VoiceScheduledCall",
+    "Wallet",
+    "WalletTransaction",
+    "WalletTransactionKind",
     "WebhookEndpoint",
+    "Workflow",
+    "WorkflowRun",
     "Workspace",
 ]

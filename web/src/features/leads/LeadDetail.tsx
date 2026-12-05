@@ -12,6 +12,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react'
+import { GitBranch, History, PhoneCall, Table2 } from 'lucide-react'
 
 import { ApiError } from '@/api/client'
 import type {
@@ -29,12 +30,15 @@ import type {
   TemplateChannel,
 } from '@/api/types'
 import { Badge } from '@/components/ui/badge'
+import { DetailSection } from '@/components/ui/detail-section'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { AiCallSummaryCard } from '@/features/calls/AiCallSummaryCard'
+import { ScheduledCallCard } from '@/features/calls/ScheduledCallCard'
 import type { VoiceCallSummary } from '@/features/calls/api'
 import { useVoiceCalls } from '@/features/calls/api'
 import { useActionFieldTypes } from '@/features/fields/api'
@@ -49,10 +53,12 @@ import {
   useRecordMessage,
   useRenderTemplate,
   useRefreshLeadData,
+  useSetVoiceApproval,
   useTriggerVoiceCall,
   useUpdateLead,
 } from '@/features/leads/api'
 import { LeadTimeline } from '@/features/leads/LeadTimeline'
+import { AgentTestPanel } from '@/features/voice/AgentTestPanel'
 import { StarRating } from '@/features/leads/StarRating'
 import { LeadLabels } from '@/features/work/LeadLabels'
 import { LeadTasks } from '@/features/work/LeadTasks'
@@ -98,6 +104,51 @@ function awaitingSummaryUpgrade(items: readonly LeadAction[] | undefined): boole
  *   `summary_source` FALLBACK  finished, Bolna's summary may still upgrade it
  *   otherwise                  settled, stop
  */
+/**
+ * Approved for AI calling (docs/15). Batch calls dial approved leads only, so
+ * this is the look before a lead is called: check what the agent will know
+ * below, then switch it on. The "AI Call" button does not need it — pressing
+ * that is choosing this lead there and then.
+ */
+function VoiceApprovalSwitch({
+  approvedAt,
+  pending,
+  error,
+  onChange,
+}: {
+  readonly approvedAt: string | null
+  readonly pending: boolean
+  readonly error: Error | null
+  readonly onChange: (approved: boolean) => void
+}) {
+  const approved = approvedAt !== null
+  return (
+    <div className="border-border/60 space-y-1 rounded-xl border p-3" data-testid="voice-approval">
+      <div className="flex items-center justify-between gap-3">
+        <Label htmlFor="voice-approval" className="text-sm font-medium">
+          Approved for AI calling
+        </Label>
+        <Switch
+          id="voice-approval"
+          checked={approved}
+          disabled={pending}
+          onCheckedChange={onChange}
+        />
+      </div>
+      <p className="text-muted-foreground text-xs">
+        {approved
+          ? `Approved ${new Date(approvedAt).toLocaleString()}. Batch calls will include this lead.`
+          : 'Batch calls skip this lead until it is approved. Check what the agent will know below first.'}
+      </p>
+      {error ? (
+        <p role="alert" className="text-destructive text-xs">
+          {error instanceof ApiError ? error.message : 'The approval could not be saved.'}
+        </p>
+      ) : null}
+    </div>
+  )
+}
+
 function callNeedsWatching(call: VoiceCallSummary | undefined): boolean {
   if (!call) return false
   // A call nobody could still be waiting on must not poll for as long as the
@@ -136,6 +187,18 @@ const ACTION_MESSAGES: Record<string, string> = {
 
 function message(cause: unknown): string {
   if (!(cause instanceof ApiError)) return 'That action failed.'
+  // The wallet refuses a call it cannot cover (docs/14). Say how short it is,
+  // in the wallet's own currency, rather than only that it is.
+  if (cause.code === 'wallet_insufficient_balance') {
+    const { balance, required, currency } = cause.detail
+    if (typeof balance === 'string' && typeof required === 'string') {
+      const unit = typeof currency === 'string' ? `${currency} ` : ''
+      return (
+        `Not enough call balance: the wallet has ${unit}${balance} and a call needs at least ` +
+        `${unit}${required}. Recharge the wallet to call again.`
+      )
+    }
+  }
   const fields = cause.detail.fields
   if (fields && typeof fields === 'object' && !Array.isArray(fields)) {
     const parts = Object.entries(fields as Record<string, string>).map(
@@ -211,6 +274,7 @@ export function LeadDetail({
   const addNote = useAddNote(workspaceId)
   const logCall = useLogCall(workspaceId)
   const triggerVoiceCall = useTriggerVoiceCall(workspaceId)
+  const setVoiceApproval = useSetVoiceApproval(workspaceId)
   const logCustom = useLogCustomAction(workspaceId)
   const recordMessage = useRecordMessage(workspaceId)
   const renderTemplate = useRenderTemplate(workspaceId)
@@ -317,16 +381,24 @@ export function LeadDetail({
    * response has to be read rather than assumed — otherwise a refused call
    * shows a cheerful "started" message and nobody dials anybody.
    */
-  const startVoiceCall = async (followup = false) => {
+  const startVoiceCall = async (followup = false, testPhone?: string) => {
     setError(null)
     setVoiceNotice(null)
     try {
-      const result = await triggerVoiceCall.mutateAsync({ lead_id: lead.id, followup })
+      const result = await triggerVoiceCall.mutateAsync({
+        lead_id: lead.id,
+        followup,
+        ...(testPhone ? { test_phone: testPhone } : {}),
+      })
       if (result.error !== null || result.execution_id === null) {
         setError(result.error ?? 'Bolna accepted the request but returned no call id.')
         return
       }
-      const kind = followup ? 'Follow-up call' : 'AI call'
+      const kind = result.is_test
+        ? `Test call to ${result.recipient_phone}`
+        : followup
+          ? 'Follow-up call'
+          : 'AI call'
       setVoiceNotice(
         `${kind} started · ${result.bolna_status ?? result.status}` +
           (result.call_count > 0 ? ` · call ${result.call_count + 1} for this lead` : '') +
@@ -367,7 +439,7 @@ export function LeadDetail({
         </p>
       ) : null}
 
-      <section className="mb-6 space-y-3">
+      <DetailSection title="Stage and rating" icon={GitBranch} tone="a">
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="space-y-1.5">
             <Label htmlFor="lead-stage">Stage</Label>
@@ -443,11 +515,13 @@ export function LeadDetail({
             />
           </div>
         </div>
-      </section>
+      </DetailSection>
 
-      <section className="mb-6 space-y-3 border-t pt-4">
-        <div className="flex items-center justify-between">
-          <h3 className="text-sm font-medium">Fields</h3>
+      <DetailSection
+        title="Fields"
+        icon={Table2}
+        tone="b"
+        action={
           <Button
             size="sm"
             disabled={Object.keys(draft).length === 0 || updateLead.isPending}
@@ -455,8 +529,8 @@ export function LeadDetail({
           >
             Save {Object.keys(draft).length > 0 ? `(${Object.keys(draft).length})` : ''}
           </Button>
-        </div>
-
+        }
+      >
         {visibleFields.map((field) => {
           const renderer = rendererFor(field)
           if (!renderer) return null
@@ -495,10 +569,15 @@ export function LeadDetail({
               : 'No fields are visible to your permission template.'}
           </p>
         ) : null}
-      </section>
+      </DetailSection>
 
-      <section className="mb-6 space-y-3 border-t pt-4">
-        <h3 className="text-sm font-medium">Log activity</h3>
+      <DetailSection title="Log activity" icon={PhoneCall} tone="a">
+        <VoiceApprovalSwitch
+          approvedAt={lead.voice_approved_at}
+          pending={setVoiceApproval.isPending}
+          error={setVoiceApproval.error}
+          onChange={(approved) => setVoiceApproval.mutate({ leadId: lead.id, approved })}
+        />
 
         <div className="space-y-2">
           <div className="flex flex-wrap gap-2">
@@ -538,9 +617,17 @@ export function LeadDetail({
           </p>
         </div>
 
+        <AgentTestPanel
+          workspaceId={workspaceId}
+          leadId={lead.id}
+          busy={triggerVoiceCall.isPending}
+          onTestCall={(phone) => void startVoiceCall(false, phone)}
+        />
+
         {/* The most recent completed AI call for *this* lead. Summary only —
             transcript and provider payload live on the call's own page. */}
         <AiCallSummaryCard workspaceId={workspaceId} leadId={lead.id} />
+        <ScheduledCallCard workspaceId={workspaceId} leadId={lead.id} />
 
         <div className="space-y-2">
           <Textarea
@@ -601,14 +688,13 @@ export function LeadDetail({
             )
           }
         />
-      </section>
+      </DetailSection>
 
-      <LeadLabels workspaceId={workspaceId} leadId={lead.id} />
+      <LeadLabels workspaceId={workspaceId} leadId={lead.id} tone="b" />
 
-      <LeadTasks workspaceId={workspaceId} leadId={lead.id} />
+      <LeadTasks workspaceId={workspaceId} leadId={lead.id} tone="a" />
 
-      <section className="border-t pt-4">
-        <h3 className="mb-3 text-sm font-medium">Timeline</h3>
+      <DetailSection title="Timeline" icon={History} tone="b" className="mb-0">
         <LeadTimeline
           actions={timeline.data?.items ?? []}
           stages={stages}
@@ -616,7 +702,7 @@ export function LeadDetail({
           dispositions={dispositions}
           actionTypes={actionTypes}
         />
-      </section>
+      </DetailSection>
     </aside>
   )
 }

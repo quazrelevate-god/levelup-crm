@@ -1,5 +1,5 @@
 /**
- * The notification bell (docs/17).
+ * The notification bell (docs/27).
  *
  * A button with an unread badge, and a panel listing the twenty most recent.
  * Clicking one marks it read and goes to the lead — or to the call, when the

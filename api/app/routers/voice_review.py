@@ -1,4 +1,4 @@
-"""The extraction review queue's endpoints (docs/18).
+"""The extraction review queue's endpoints (docs/28).
 
 Two capabilities, deliberately different.
 

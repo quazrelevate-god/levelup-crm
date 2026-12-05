@@ -117,18 +117,6 @@ class LeadService:
         self._assignment: AssignmentEngine | None = None
         self._last_validation: Any = None
 
-    @property
-    def projection(self) -> FieldProjectionService:
-        """The caller's own projection, for services that need to ask it
-        directly rather than through a lead read.
-
-        Exposed read-only so a collaborator — the extraction review queue,
-        whose rows hold field values but are not lead objects — can filter on
-        the same definition of "may view" this service already uses, instead
-        of building a second one from the same grants.
-        """
-        return self._projection
-
     # --- setup -------------------------------------------------------------
 
     async def _load_schema(self) -> ValueValidator:
@@ -187,6 +175,17 @@ class LeadService:
         return str(value) if value not in (None, "") else None
 
     @property
+    def projection(self) -> FieldProjectionService:
+        """The caller's field projection, for services that compose this one.
+
+        Read-only on purpose: a collaborator whose rows hold field values but
+        are not lead objects — the extraction review queue (docs/28) — filters
+        on the same definition of "may view" this service already uses,
+        instead of building a second one from the same grants.
+        """
+        return self._projection
+
+    @property
     def last_validation(self) -> Any:
         """The last `ValidatedValues` this service produced, or None.
 
@@ -219,6 +218,20 @@ class LeadService:
     def _visibility_clause(self) -> Any:
         """This caller's lead-visibility predicate. See `lead_visibility_clause`."""
         return lead_visibility_clause(sees_all=self._sees_all, visible=self._visible)
+
+    async def visible_leads(self, lead_ids: Sequence[uuid.UUID]) -> list[Lead]:
+        """The leads among these ids this caller can see, in the order given.
+
+        Deleted, another workspace's, or outside this caller's visibility are
+        simply absent — the caller compares counts to say how many.
+        """
+        statement = self._session.select(Lead).where(
+            Lead.id.in_(list(lead_ids)), Lead.deleted_at.is_(None)
+        )
+        if (clause := self._visibility_clause()) is not None:
+            statement = statement.where(clause)
+        found = {lead.id: lead for lead in (await self._session.execute(statement)).scalars()}
+        return [found[i] for i in dict.fromkeys(lead_ids) if i in found]
 
     async def get_lead(self, lead_id: uuid.UUID) -> Lead:
         statement = (
@@ -297,6 +310,14 @@ class LeadService:
             "labels": validator.project_labels(visible),
             "last_action_at": (lead.last_action_at.isoformat() if lead.last_action_at else None),
             "created_at": lead.created_at.isoformat(),
+            # Approved for AI calling (docs/15). Not a field value, so not
+            # subject to projection: it says who may be dialled, not who they are.
+            "voice_approved_at": (
+                lead.voice_approved_at.isoformat() if lead.voice_approved_at else None
+            ),
+            "voice_approved_by_id": (
+                str(lead.voice_approved_by_id) if lead.voice_approved_by_id else None
+            ),
         }
 
     # --- writes ------------------------------------------------------------
@@ -427,6 +448,24 @@ class LeadService:
         )
         await self._session.flush()
         return lead, writer
+
+    async def apply_update(
+        self,
+        lead: Lead,
+        writer: ActionWriter,
+        *,
+        values: Mapping[str, Any] | None = None,
+        stage_id: uuid.UUID | None = None,
+        lost_reason_id: uuid.UUID | None = None,
+    ) -> None:
+        """One change appended to a changeset the caller already opened.
+
+        For a workflow run, whose several steps are one batch on the timeline
+        and undo as one. The caller owns the changeset and the flush.
+        """
+        await self._apply_update(
+            lead, writer, values=values, stage_id=stage_id, lost_reason_id=lost_reason_id
+        )
 
     async def _apply_update(
         self,

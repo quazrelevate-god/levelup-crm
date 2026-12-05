@@ -1,5 +1,5 @@
 /**
- * One queued extraction, as a decision (docs/18).
+ * One queued extraction, as a decision (docs/28).
  *
  * The comparison is the whole screen: what the field holds, what the agent
  * heard, and whether they disagree. The brief this came from asks that form

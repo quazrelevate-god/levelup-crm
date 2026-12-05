@@ -91,6 +91,80 @@ class VoiceSummaryUpdateResult(BaseModel):
 # --- Phase 2: the Bolna integration ---------------------------------------
 
 
+class VoiceCallingNumbersWrite(BaseModel):
+    """The operator's numbers a workspace's AI calls go out from (docs/16)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    numbers: list[str] = Field(default_factory=list, max_length=20)
+
+
+class VoiceCallingNumbersRead(BaseModel):
+    #: In rotation order. Empty: Bolna's default number.
+    numbers: list[str]
+    #: Whether the caller may change them — only the platform operator.
+    editable: bool
+
+
+class NumberRequestCreate(BaseModel):
+    """A client asking for a calling number (docs/16)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: Where they would like it from, e.g. "Karnataka". A wish, not a promise.
+    region: str | None = Field(default=None, max_length=80)
+    note: str | None = Field(default=None, max_length=500)
+
+
+class NumberRequestFulfil(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    #: The number the operator bought in Bolna for this request.
+    phone_number: str = Field(min_length=3, max_length=32)
+
+
+class NumberRequestRead(BaseModel):
+    id: uuid.UUID
+    status: str
+    region: str | None
+    note: str | None
+    #: Money as a string, like every wallet amount ("850.00").
+    monthly_price: str
+    currency: str
+    phone_number: str | None
+    paid_until: dt.datetime | None
+    created_at: dt.datetime
+    fulfilled_at: dt.datetime | None
+    cancelled_at: dt.datetime | None
+
+
+class NumberRequestsRead(BaseModel):
+    items: list[NumberRequestRead]
+    #: What a new request costs per 30 days.
+    monthly_price: str
+    currency: str
+    #: Whether the caller may fulfil and cancel — the platform operator.
+    is_operator: bool
+
+
+class VoiceApprovalWrite(BaseModel):
+    """Switch a lead's approval for AI calling on or off (docs/15)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    approved: bool
+
+
+class VoiceApprovalRead(BaseModel):
+    lead_id: uuid.UUID
+    approved: bool
+    approved_at: dt.datetime | None = None
+    #: The membership that switched it on.
+    approved_by_id: uuid.UUID | None = None
+    #: False when the switch was already where it was asked to be.
+    changed: bool
+
+
 class VoiceCallTrigger(BaseModel):
     """Ask the CRM to place a Bolna call to an existing lead.
 
@@ -114,6 +188,10 @@ class VoiceCallTrigger(BaseModel):
     #: they never made. The browser says "follow up with this lead"; the server
     #: says which conversation that is.
     followup: bool = False
+    #: A **test call** (docs/15): dial this number instead of the lead's, with
+    #: the lead's full context, to hear exactly what the lead would hear. It is
+    #: recorded and charged like any call but never moves the lead's stage.
+    test_phone: str | None = Field(default=None, min_length=4, max_length=32)
 
     @model_validator(mode="after")
     def _exactly_one_identifier(self) -> VoiceCallTrigger:
@@ -144,6 +222,52 @@ class VoiceCallTriggerResult(BaseModel):
     previous_call_summary: str | None = None
     call_count: int = 0
     error: str | None = None
+    #: True when this was a test call to a tester's phone.
+    is_test: bool = False
+
+
+class VoiceCallPreviewRequest(BaseModel):
+    """Which lead to preview, identified exactly as for a real call."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    lead_id: uuid.UUID | None = None
+    phone: str | None = Field(default=None, min_length=1, max_length=32)
+    #: Preview the follow-up a real call would place, rather than a first call.
+    followup: bool = False
+
+    @model_validator(mode="after")
+    def _exactly_one_identifier(self) -> VoiceCallPreviewRequest:
+        if (self.lead_id is None) == (self.phone is None):
+            raise ValueError("Provide exactly one of lead_id or phone")
+        return self
+
+
+class VoiceCallPreviewRead(BaseModel):
+    """What a call to this lead would carry, with nothing sent (docs/15)."""
+
+    lead_id: uuid.UUID
+    recipient_phone: str | None = None
+    agent_id: str | None = None
+    #: Exactly the `user_data` a real call would send. Same projection: a
+    #: field the caller may not view is absent here as it would be there.
+    user_data: dict[str, Any] = Field(default_factory=dict)
+    #: Variables that would reach the agent empty — what it will not know.
+    blank_variables: list[str] = Field(default_factory=list)
+    previous_call_summary: str | None = None
+    call_count: int = 0
+
+
+class VoiceVariableRead(BaseModel):
+    """One variable an agent's prompt can use, written `{name}` in Bolna."""
+
+    name: str
+    #: `field` (a workspace lead field) or `crm` (reserved, set by the CRM).
+    kind: str
+    label: str
+    description: str
+    always_sent: bool
+    field_type: str | None = None
 
 
 class VoiceExecutionWebhook(BaseModel):
@@ -287,6 +411,14 @@ class VoiceCallSummaryRead(BaseModel):
     created_at: dt.datetime
     dispatched_at: dt.datetime | None = None
     completed_at: dt.datetime | None = None
+    #: A test call to a tester's phone, not a call the lead received.
+    is_test: bool = False
+    #: Bolna recorded it; play it through `/voice/calls/{id}/recording`.
+    has_recording: bool = False
+    #: How it ended (docs/20): who hung up, the carrier's reason, ring time.
+    hangup_by: str | None = None
+    hangup_reason: str | None = None
+    ring_seconds: int | None = None
 
 
 class ExtractionRead(BaseModel):
@@ -313,6 +445,8 @@ class VoiceCallDetailRead(VoiceCallSummaryRead):
     """One AI call, in full. The dedicated call page's read."""
 
     recipient_phone: str
+    #: The calling number it went out from (docs/16); None on Bolna's default.
+    caller_phone: str | None = None
     transcript: str | None = None
     extracted_data: dict[str, Any] = Field(default_factory=dict)
     #: The same extractions, flattened for display: one entry per extracted
@@ -386,3 +520,82 @@ class CallEligibilityRead(BaseModel):
     consent_field: ConsentFieldRef | None
     window: CallingWindowPayload | None
     timezone: str
+
+class ScheduledCallRead(BaseModel):
+    """An AI call to be placed later (docs/22)."""
+
+    id: uuid.UUID
+    lead_id: uuid.UUID
+    lead_name: str
+    due_at: dt.datetime
+    #: PENDING, PLACING, PLACED, CANCELLED, SKIPPED, FAILED.
+    status: str
+    #: CALLBACK (the lead asked), WORKFLOW, MANUAL, or BULK (docs/23).
+    source: str
+    purpose: str | None = None
+    reason: str | None = None
+    call_id: uuid.UUID | None = None
+    attempts: int = 0
+    last_error: str | None = None
+    created_at: dt.datetime
+
+
+class ScheduledCallCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    lead_id: uuid.UUID
+    #: With a timezone. Moved into calling hours if outside them.
+    due_at: dt.datetime
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class BulkCallCreate(BaseModel):
+    """Call these leads now with AI, in this order (docs/23)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    lead_ids: list[uuid.UUID] = Field(min_length=1, max_length=500)
+
+
+class BulkCallResult(BaseModel):
+    queued: int
+    #: Already waiting for an AI call; left as it was.
+    already_waiting: int
+    #: Covered by the never-AI-call rule.
+    never_call: int
+    #: Deleted, or not a lead this caller can see.
+    not_found: int
+    #: When the first call can start: now, or when calling hours open.
+    starts_at: dt.datetime | None = None
+    #: How many calls run at the same time.
+    at_once: int
+
+
+class BulkCallStatus(BaseModel):
+    """The bulk AI call in progress, for the lead list."""
+
+    #: Leads still waiting their turn.
+    waiting: int
+    #: AI calls going right now (any kind).
+    on_calls: int
+    at_once: int
+
+
+class BulkCallStop(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    #: Only these leads; every waiting bulk call when absent.
+    lead_ids: list[uuid.UUID] | None = Field(default=None, max_length=500)
+
+
+class BulkCallStopped(BaseModel):
+    cancelled: int
+
+
+class AutoCallbackSetting(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    #: Book the AI call a lead asks for on a call.
+    enabled: bool = False
+    #: The lead field the call writes the asked-for time into.
+    field_key: str | None = Field(default=None, max_length=64)

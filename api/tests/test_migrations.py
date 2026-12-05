@@ -71,10 +71,29 @@ EXPECTED_REVISIONS = [
     # Post-call automation (docs/13): each call's transcript, duration,
     # summary and call-log link on its execution row.
     "0016_voice_post_call",
-    # In-app notifications (docs/17): one row per recipient per event, so
+    # Prepaid AI-call wallets (docs/14): balance and append-only ledger.
+    "0017_wallets",
+    # Test calls (docs/15): a call to a tester's phone carrying a lead's context.
+    "0018_voice_test_calls",
+    # Approval for AI calling (docs/15): batches dial approved leads only.
+    "0019_voice_approval",
+    # Calling numbers (docs/16): which numbers a workspace's AI calls come from.
+    "0020_voice_calling_numbers",
+    # Number requests (docs/16): clients rent calling numbers from the wallet.
+    "0021_voice_number_requests",
+    # Call facts (docs/17): reference details the agent is told, chosen by rule.
+    "0022_call_facts",
+    # Connected apps and workflows (docs/18): Razorpay payments start workflows.
+    "0023_automations",
+    # The operator console (docs/19): its action history, and support access.
+    "0024_operator_console",
+    # Scheduled AI calls, workflow waits, app tokens (docs/22).
+    "0025_scheduled_calls_and_waits",
+    # In-app notifications (docs/27): one row per recipient per event, so
     # per-person read state has somewhere to live.
-    "0017_notifications",
-    "0018_extraction_reviews",
+    "0026_notifications",
+    # The extraction review queue (docs/28).
+    "0027_extraction_reviews",
 ]
 
 
@@ -181,13 +200,17 @@ async def test_no_enum_in_the_database_encodes_business_taxonomy(
         # is kept verbatim in a text column, because a vendor's words are not
         # ours to freeze into the schema either.
         "voice_call_status",
+        # docs/14 — the four ways a wallet balance moves: a payment, a
+        # discount, a correction, a call. The product's own ledger mechanics;
+        # no client names these, and each has a sign the database enforces.
+        "wallet_transaction_kind",
         # M11 — what an in-app notification is about: a lead arrived, an AI
         # call finished, an AI call failed, an extraction needs checking. Four
         # events the *product* raises. A customer does not invent these and
         # cannot rename them; what any of them says about a lead is assembled
         # at read time from that workspace's own fields.
         "notification_kind",
-        # docs/18 — where one queued extraction stands: pending, accepted or
+        # docs/28 — where one queued extraction stands: pending, accepted or
         # rejected. These name what the *reviewer* did, which is a product
         # concept: a workspace can neither invent a fourth state nor rename
         # these three, and none of them is anybody's business vocabulary.

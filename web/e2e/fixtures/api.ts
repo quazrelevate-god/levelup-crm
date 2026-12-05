@@ -603,7 +603,7 @@ export function voiceCall(overrides: Record<string, unknown> = {}) {
 }
 
 /**
- * One queued extraction (docs/18). Differs from the stored value by default,
+ * One queued extraction (docs/28). Differs from the stored value by default,
  * because a row whose values agree is the uninteresting case.
  */
 export function extractionReview(overrides: Record<string, unknown> = {}) {
@@ -2262,7 +2262,7 @@ export async function stubApi(page: Page, options: StubOptions = {}): Promise<St
       })
     }
 
-    // --- extraction review (docs/18) -------------------------------------
+    // --- extraction review (docs/28) -------------------------------------
     if (path.endsWith('/voice/extraction-mode')) {
       if (method === 'PUT') {
         const body = JSON.parse(route.request().postData() ?? '{}') as {
@@ -2319,7 +2319,7 @@ export async function stubApi(page: Page, options: StubOptions = {}): Promise<St
       return json(route, 200, { items: rows, total: rows.length, limit: 50, offset: 0 })
     }
 
-    // --- notifications (docs/17) -----------------------------------------
+    // --- notifications (docs/27) -----------------------------------------
     // The bell mounts in the app shell, so every signed-in page asks for its
     // unread count. Served here rather than left to the 404 fallthrough: a
     // failing count would render the bell's error state on every spec.

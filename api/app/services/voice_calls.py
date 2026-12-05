@@ -37,6 +37,11 @@ a lead unless `BOLNA_CREATE_MISSING_LEADS` is explicitly on (see
 with a safe fallback, and written as exactly one `CALL_LOGGED` action marked
 `source: AI_CALL` whose body is that summary.
 
+**Metered workspaces pay per connected minute** (docs/14). `trigger` refuses
+to dial when the wallet cannot cover a minute; every terminal delivery settles
+what the call still owes. Both go through `WalletService`, which leaves a
+workspace without a wallet unmetered.
+
 **Write-back is idempotent at two levels.** `voice_call_executions.completed_at`
 gates the whole operation, and `VoiceContextService.update_last_call_summary` is
 independently idempotent on `external_id`. Either alone would be enough for the
@@ -50,9 +55,14 @@ import dataclasses
 import datetime as dt
 import logging
 import uuid
+from collections.abc import Callable
 from typing import Any
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import func, select
 
 from app.errors import api_error, not_found
+from app.fields.registry import FieldValueError, ValidationContext, normalise_phone
 from app.fields.rendering import render_for_voice
 from app.integrations.bolna import BolnaCallRequest, BolnaClient, BolnaSettings
 from app.models.enums import (
@@ -70,13 +80,18 @@ from app.models.voice import VoiceCallExecution
 from app.models.workspace import Workspace
 from app.schemas.voice import VoiceExecutionWebhook
 from app.services.actions import ActionWriter
+from app.services.call_facts import CallFactService
 from app.services.lead_context import LeadContextBuilder
 from app.services.leads import LeadService
 from app.services.notifications import NotificationWriter
+from app.services.number_requests import NumberRequestService
 from app.services.program_context import ProgramContextService
+from app.services.scheduled_calls import ScheduledCallService
+from app.services.system_filters import lead_matches, parse_rule
 from app.services.voice_context import VoiceContext, VoiceContextService
 from app.services.voice_extraction import ExtractionOutcome, VoiceExtractionService
 from app.services.voice_followup import OPENING_KEY, PURPOSE_KEY, opening_line
+from app.services.voice_hours import CallingHours, within_calling_hours
 from app.services.voice_postcall import (
     CALLER_PHONE_PATHS,
     DIRECTION_PATHS,
@@ -95,8 +110,16 @@ from app.services.voice_postcall import (
     normalise_execution,
     summarize_call,
 )
+from app.services.voice_recordings import call_ending
 from app.services.voice_review import ReviewService
-from app.services.voice_settings import VOICE_OUTCOME_STAGES, read_outcome_stages
+from app.services.voice_settings import (
+    VOICE_OUTCOME_STAGES,
+    read_auto_callback,
+    read_never_call,
+    read_outcome_stages,
+)
+from app.services.wallet import WalletService
+from app.services.workflows import WorkflowEngine
 from app.tenancy.session import ScopedSession
 
 logger = logging.getLogger(__name__)
@@ -175,6 +198,25 @@ class TriggerOutcome:
 
 
 @dataclasses.dataclass(slots=True)
+class CallPreview:
+    """What a call to this lead would carry, without placing it (docs/15)."""
+
+    lead_id: uuid.UUID
+    #: The number a real call would dial; `None` when the lead has none.
+    recipient_phone: str | None
+    agent_id: str | None
+    user_data: dict[str, Any]
+    #: Variables that would reach the agent empty: what it will *not* know.
+    blank_variables: list[str]
+    previous_call_summary: str | None
+    call_count: int
+
+
+#: Shown in a preview where a real call carries a fresh idempotency key.
+PREVIEW_IDEMPOTENCY = "(set when the call is placed)"
+
+
+@dataclasses.dataclass(slots=True)
 class WebhookOutcome:
     """The result of processing one Bolna delivery.
 
@@ -220,6 +262,8 @@ class VoiceCallService:
         create_missing_leads: bool = False,
         summarizer: CallSummarizer | None = None,
         program_context: ProgramContextService | None = None,
+        calling_hours: CallingHours | None = None,
+        clock: Callable[[], dt.datetime] | None = None,
     ) -> None:
         self._session = session
         self._workspace = workspace
@@ -240,6 +284,10 @@ class VoiceCallService:
         self._program_context = program_context or ProgramContextService(None)
         # No I/O and no configuration: it only reshapes what is already loaded.
         self._lead_context = LeadContextBuilder()
+        # `None` means no restriction. The clock is injectable so the window
+        # can be tested at a fixed moment instead of whenever the suite runs.
+        self._calling_hours = calling_hours
+        self._clock: Callable[[], dt.datetime] = clock or (lambda: dt.datetime.now(dt.UTC))
 
     # --- configuration ------------------------------------------------------
 
@@ -256,6 +304,29 @@ class VoiceCallService:
                 "This deployment has no Bolna credentials configured",
             )
         return self._client, self._config
+
+    def _ensure_calling_hours(self) -> None:
+        """Refuse a call outside the permitted window, in the workspace's time."""
+        if self._calling_hours is None:
+            return
+        timezone = self._workspace.timezone
+        now = self._clock()
+        if within_calling_hours(self._calling_hours, timezone=timezone, now=now):
+            return
+        start, end = self._calling_hours
+        local = now.astimezone(ZoneInfo(timezone))
+        raise api_error(
+            422,
+            "outside_calling_hours",
+            f"AI calls can only be placed between {start:%H:%M} and {end:%H:%M} "
+            f"({timezone}). It is {local:%H:%M} there now.",
+            start=f"{start:%H:%M}",
+            end=f"{end:%H:%M}",
+            timezone=timezone,
+        )
+
+    def _wallet(self) -> WalletService:
+        return WalletService(self._session, workspace=self._workspace)
 
     # --- outbound -----------------------------------------------------------
 
@@ -315,6 +386,13 @@ class VoiceCallService:
         )
 
         user_data: dict[str, Any] = dict(rendered)
+        # Every field this caller may see is sent, filled or not (docs/15). An
+        # absent key is left in the agent's prompt as the literal `{age}`, which
+        # a model can read as something to fill in; an empty one reads as "not
+        # known", which the agent is told never to guess past. Fields the
+        # caller may not view stay absent — the projection decides, as always.
+        for key in self._leads.projection.visible_field_keys([field.key for field in fields]):
+            user_data.setdefault(key, "")
         user_data.update(
             {
                 # Frozen by contract §4.
@@ -324,6 +402,9 @@ class VoiceCallService:
                 # The continuity block — the whole point of the milestone.
                 "crm_call_count": str(context.call_count),
                 "crm_is_repeat_caller": "yes" if context.call_count else "no",
+                # Who dialled whom (docs/16). The caller lookup overrides this
+                # to "inbound" when a lead rings one of the workspace's numbers.
+                "crm_call_direction": "outbound",
             }
         )
         # Which conversation this is. Omitted entirely on a first call rather
@@ -365,12 +446,24 @@ class VoiceCallService:
         # not. Built from `rendered`, so the projection and rendering
         # chokepoints are the same ones every other read uses. Omitted entirely
         # when the record has nothing worth saying.
+        # Call facts (docs/17): the workspace's reference details for this lead
+        # — batch dates, mentors — from the first fact set whose rule it meets.
+        # Every key any active set uses is sent, blank when this lead's set does
+        # not have it, for the same reason empty fields are (docs/15).
+        facts_service = CallFactService(self._session, workspace=self._workspace)
+        for key in await facts_service.all_keys():
+            user_data.setdefault(key, "")
+        matched = await facts_service.match(context.lead_id)
+        if matched is not None:
+            user_data.update(matched.values)
+
         lead_context = self._lead_context.build(
             rendered,
             fields,
             stage_name=context.stage_name,
             timezone_name=self._workspace.timezone,
             created_at=context.created_at,
+            facts=matched.lines if matched is not None else (),
         )
         if lead_context:
             user_data["crm_lead_context"] = lead_context
@@ -393,6 +486,7 @@ class VoiceCallService:
         *,
         agent_id: str | None = None,
         purpose: VoiceCallPurpose | None = None,
+        test_phone: str | None = None,
     ) -> TriggerOutcome:
         """Place a Bolna call for an existing lead.
 
@@ -419,6 +513,12 @@ class VoiceCallService:
                 "voice_agent_not_configured",
                 "No Bolna agent id configured for this deployment",
             )
+        # Before anything is written or sent: a refused call leaves no QUEUED
+        # row behind and costs Bolna nothing.
+        if test_phone is None:
+            await self._ensure_not_excluded(lead)
+        self._ensure_calling_hours()
+        await self._wallet().ensure_can_call()
 
         context = await self._context.get_context(lead)
         # Only the phone field, with no fallback to `identity_value`. That
@@ -428,6 +528,11 @@ class VoiceCallService:
         # where a call placed to "Perumal" is a vendor error message nobody
         # can trace back to a CRM configuration choice.
         recipient = context.phone
+        # A test call (docs/15) carries this lead's context to the tester's own
+        # phone instead. Everything else — memory, wallet, calling hours — is
+        # exactly a real call's, which is the point of testing it.
+        if test_phone is not None:
+            recipient = self._test_recipient(test_phone)
         if not recipient:
             raise api_error(422, "lead_has_no_phone", "That lead has no phone number")
 
@@ -436,13 +541,19 @@ class VoiceCallService:
             context, idempotency_key=idempotency_key, purpose=purpose
         )
 
+        # Rent that has fallen due is charged before a number is chosen, so a
+        # number the wallet stopped paying for is out of the rotation (docs/16).
+        await NumberRequestService(self._session, workspace=self._workspace).settle_due()
+        caller_phone = await self._next_calling_number()
         row = VoiceCallExecution(
             lead_id=lead.id,
             recipient_phone=recipient,
+            caller_phone=caller_phone,
             agent_id=resolved_agent,
             idempotency_key=idempotency_key,
             status=VoiceCallStatus.QUEUED,
             context_sent=user_data,
+            is_test=test_phone is not None,
         )
         self._session.add(row)
         await self._session.flush()
@@ -455,6 +566,7 @@ class VoiceCallService:
                 agent_id=resolved_agent,
                 recipient_phone_number=recipient,
                 user_data=user_data,
+                from_phone_number=caller_phone,
             )
         )
 
@@ -475,6 +587,114 @@ class VoiceCallService:
             context=context,
             user_data=user_data,
             error=result.error,
+        )
+
+    async def _after_call(
+        self,
+        lead: Lead,
+        row: VoiceCallExecution,
+        *,
+        succeeded: bool,
+        now: dt.datetime,
+        callback_key: str | None,
+        callback_before: Any,
+    ) -> None:
+        """What a finished call sets in motion (docs/22): the callback the
+        lead asked for, and every workflow that starts on "AI call finished"."""
+        if callback_key is not None and succeeded:
+            said = (lead.values or {}).get(callback_key)
+            if said not in (None, "") and said != callback_before:
+                await ScheduledCallService(
+                    self._session,
+                    workspace=self._workspace,
+                    actor_id=self._actor_id,
+                    hours=self._calling_hours,
+                ).from_callback_request(lead, said=str(said), call_ended_at=now)
+
+        ending = call_ending(row)
+        data: dict[str, Any] = {
+            "answered": "yes" if succeeded else "no",
+            "status": row.bolna_status or "",
+            "duration_seconds": row.duration_seconds or 0,
+            "summary": row.summary or "",
+            "hangup_by": ending.hangup_by or "",
+            "hangup_reason": ending.hangup_reason or "",
+        }
+        await WorkflowEngine(self._session, workspace=self._workspace).run_trigger(
+            "voice.call_finished", lead, data
+        )
+
+    async def _ensure_not_excluded(self, lead: Lead) -> None:
+        """Refuse a lead the workspace's never-AI-call rule covers (docs/18).
+
+        Checked here, the one place every call passes — the lead panel, a
+        batch, anything later — so no caller can forget it. A test call rings
+        the tester, not the lead, and is not refused.
+        """
+        rule = parse_rule(read_never_call(self._workspace.settings))
+        if rule is None:
+            return
+        if await lead_matches(self._session, self._workspace, rule, lead.id):
+            raise api_error(
+                409,
+                "lead_excluded_from_ai_calls",
+                "This lead matches your “Never AI-call” rule, so the AI will not call them. "
+                "Change the rule in Settings → AI calling rules if this is wrong.",
+            )
+
+    async def _next_calling_number(self) -> str | None:
+        """The workspace's next calling number, in turn (docs/16).
+
+        Rotating by how many calls the workspace has placed spreads them evenly,
+        so no one number makes every call — the pattern carriers flag as spam.
+        None when no numbers are set, and Bolna uses its default number.
+        """
+        numbers = list(self._workspace.voice_calling_numbers or [])
+        if not numbers:
+            return None
+        placed = await self._session.execute(
+            select(func.count())
+            .select_from(VoiceCallExecution)
+            .where(VoiceCallExecution.workspace_id == self._session.workspace_id)
+        )
+        return str(numbers[int(placed.scalar() or 0) % len(numbers)])
+
+    def _test_recipient(self, phone: str) -> str:
+        """The tester's number, normalised with the workspace's country code."""
+        context = ValidationContext(
+            default_country_code=self._workspace.default_country_code,
+            currency=self._workspace.currency,
+            timezone=self._workspace.timezone,
+        )
+        try:
+            normalised = normalise_phone(phone, context)
+        except FieldValueError as exc:
+            raise api_error(422, "invalid_test_phone", exc.message) from exc
+        if not normalised:
+            raise api_error(422, "invalid_test_phone", "Enter the phone number to call")
+        return normalised
+
+    async def preview(self, lead: Lead, *, purpose: VoiceCallPurpose | None = None) -> CallPreview:
+        """Exactly what a call to this lead would send, with nothing sent.
+
+        Builds `user_data` through the same `build_user_data` a real trigger
+        uses, so what an operator checks here is what the agent will get. No
+        row is written, Bolna is not contacted, and no wallet, calling-hours
+        or configuration check applies — looking costs nothing.
+        """
+        context = await self._context.get_context(lead)
+        user_data = await self.build_user_data(
+            context, idempotency_key=uuid.UUID(int=0), purpose=purpose
+        )
+        user_data["crm_idempotency"] = PREVIEW_IDEMPOTENCY
+        return CallPreview(
+            lead_id=lead.id,
+            recipient_phone=context.phone,
+            agent_id=self._config.agent_id if self._config else None,
+            user_data=user_data,
+            blank_variables=sorted(key for key, value in user_data.items() if value in ("", None)),
+            previous_call_summary=context.last_call_summary,
+            call_count=context.call_count,
         )
 
     # --- inbound ------------------------------------------------------------
@@ -1041,7 +1261,13 @@ class VoiceCallService:
         # transcript reads as unanswered, and the completed result seconds
         # later proves there was a conversation. `correcting=True` lets that
         # one case move the lead out of the unanswered stage.
-        await self._move_stage_for_outcome(lead, call, correcting=True)
+        # A test call never moves a stage: it says nothing about the lead.
+        if not row.is_test:
+            await self._move_stage_for_outcome(lead, call, correcting=True)
+
+        # A duration that only arrived now is billed now; one already billed is
+        # not billed again (`settle_call` charges only what is still owed).
+        await self._wallet().settle_call(row)
 
         # When the authoritative result arrived.
         row.completed_at = now
@@ -1171,6 +1397,7 @@ class VoiceCallService:
                     "call_status": call.status or None,
                     "summary_source": summary.source,
                     "has_transcript": call.transcript is not None,
+                    **({"test": True} if row.is_test else {}),
                 },
             )
             await self._session.flush()
@@ -1186,6 +1413,11 @@ class VoiceCallService:
                 ),
             )
         row.call_action_id = call_action_id
+
+        # What the callback field held before this call, so a time the lead
+        # asked for on *this* call can be told from one asked for before.
+        auto_callback, callback_key = read_auto_callback(self._workspace.settings)
+        callback_before = (lead.values or {}).get(callback_key) if callback_key else None
 
         # Additive extraction write-back (docs/12), only on a terminal success:
         # a failed call may carry stale extracted data. Its own AUTOMATION
@@ -1212,8 +1444,18 @@ class VoiceCallService:
             extraction = await extractor.apply(payload, lead, extraction_writer)
 
         # The stage the outcome implies, in its own AUTOMATION changeset so an
-        # operator can undo the move without undoing the call log.
-        await self._move_stage_for_outcome(lead, call)
+        # operator can undo the move without undoing the call log. Never for a
+        # test call: it was a tester on the phone, not the lead.
+        if not row.is_test:
+            await self._move_stage_for_outcome(lead, call)
+            await self._after_call(
+                lead,
+                row,
+                succeeded=call.succeeded,
+                now=now,
+                callback_key=callback_key if auto_callback else None,
+                callback_before=callback_before,
+            )
 
         # Tell the people who watch this lead, in the same transaction as the
         # call record itself — a committed call that nobody was told about, or
@@ -1258,6 +1500,9 @@ class VoiceCallService:
 
         row.completed_at = now
         row.status = VoiceCallStatus.FAILED if call.failed else VoiceCallStatus.COMPLETED
+        # In the same transaction as the write-back, so a call is never logged
+        # without being billed or billed without being logged.
+        await self._wallet().settle_call(row)
         await self._session.commit()
 
         logger.info(

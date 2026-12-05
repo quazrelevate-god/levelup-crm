@@ -23,6 +23,7 @@ from app.auth.deps import (
     get_password_hasher,
     get_token_service,
 )
+from app.auth.operator import is_operator_email, is_platform_operator
 from app.auth.passwords import PasswordHasherService
 from app.auth.rate_limit import AuthRateLimiter, RateLimitExceededError
 from app.auth.tokens import TokenService
@@ -71,6 +72,7 @@ def _membership_summaries(memberships: list[Membership]) -> list[MembershipSumma
             has_license=membership.has_license,
             availability=membership.availability.value,
             manager_id=membership.manager_id,
+            is_support=membership.is_support,
         )
         for membership in memberships
     ]
@@ -122,6 +124,7 @@ async def login(
         expires_in=pair.expires_in_seconds,
         user=UserSummary.model_validate(user),
         memberships=_membership_summaries(memberships),
+        is_platform_operator=is_operator_email(request.app.state.settings, user.email),
     )
 
 
@@ -163,6 +166,7 @@ async def refresh(
         expires_in=pair.expires_in_seconds,
         user=UserSummary.model_validate(user),
         memberships=_membership_summaries(memberships),
+        is_platform_operator=is_operator_email(request.app.state.settings, user.email),
     )
 
 
@@ -203,6 +207,7 @@ async def change_password(
 
 @router.get("/me", response_model=MeResponse, summary="The caller and their memberships")
 async def me(
+    request: Request,
     current_user: Annotated[CurrentUser, Depends(get_current_user)],
     service: Annotated[AuthService, Depends(_auth_service)],
 ) -> MeResponse:
@@ -210,6 +215,7 @@ async def me(
     return MeResponse(
         user=UserSummary.model_validate(current_user),
         memberships=_membership_summaries(memberships),
+        is_platform_operator=is_platform_operator(request.app.state.settings, current_user),
     )
 
 

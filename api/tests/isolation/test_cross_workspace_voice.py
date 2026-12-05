@@ -1,344 +1,589 @@
-"""Cross-workspace isolation for the AI voice integration.
+"""Cross-workspace isolation for the voice integration (docs/09-13).
 
-The voice surface is the most leak-prone read in the product, because it is the
-only one deliberately built to be *complete*. Everywhere else a caller sees a
-projection; `/voice/context` exists to hand an agent everything the CRM knows
-about a person so it can hold a conversation. If that read is not scoped, one
-request returns a competitor's lead in full.
+The voice surface holds the most personal data in the product — a transcript is
+a customer talking — and it has two kinds of caller, so it has two kinds of
+probe:
 
-Three shapes, as in the rest of this package, plus two the voice surface adds:
+- **members**, on `/voice/context`, `/voice/calls` and
+  `/voice/extraction-mappings`: B's ids aimed at A's path, A's caller on B's
+  path, B's lead or phone number passed *by reference* to A, and B's rows
+  absent from A's lists;
+- **the machine**, on `/voice/executions`: a key from the wrong workspace, and
+  a payload from A's key that names B's execution or B's lead. The second is
+  the dangerous one — the key is valid, the path is consistent, and only the
+  webhook's own lead resolution stands between it and a write into B.
 
-- **by phone number**, because a trigger starts from a number rather than an
-  id, so the lookup *is* the parameter and there is no uuid to get wrong
-- **by API key**, because the completion webhook authenticates as a machine
-  and carries its own workspace, so the path must not be able to redirect it
-
-Every direct-id probe asserts 404 specifically. A 403 would confirm the call,
-the context or the mapping exists.
+Every write probe is followed by B reading its own records back, so a refusal
+is proven by B's state rather than inferred from a status code.
 """
 
 from __future__ import annotations
 
+import uuid
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any
+
 import pytest
-from httpx import AsyncClient
+from fastapi import FastAPI
+from httpx import AsyncClient, Response
+from sqlalchemy.ext.asyncio import AsyncSession
+from tests.factories import WorkspaceFixture
 from tests.isolation.conftest import TenantPair
 from tests.isolation.test_cross_workspace import (
-    _REVIEW_BODIES,
     _VOICE_BODIES,
-    REVIEW_COLLECTION_ROUTES,
-    REVIEW_COLLECTION_WRITE_ROUTES,
-    REVIEW_ID_ROUTES,
+    VOICE_CATALOGUE_ROUTES,
     VOICE_COLLECTION_ROUTES,
     VOICE_COLLECTION_WRITE_ROUTES,
     VOICE_ID_ROUTES,
+    VOICE_LOOKUP_ROUTES,
 )
+
+from app.integrations.bolna import BolnaSettings, RecordingBolnaClient
+from app.models.enums import WalletTransactionKind
+from app.services.wallet import WalletService
+from app.tenancy.session import ScopedSession
 
 pytestmark = pytest.mark.integration
 
-#: B's lead carries this number. A must never be able to turn it into a lead.
-_B_PHONE = "+919000007777"
+FAKE_BOLNA_KEY = "bn-test-key-do-not-use-0000000000"
+FAKE_AGENT_ID = "11111111-2222-3333-4444-555555555555"
 
-#: A uuid that is not a call anywhere, for the routes where no real row is
-#: needed to prove the point — an id from B and an id from nowhere must be
-#: indistinguishable, or the difference is itself the oracle.
-_NOWHERE = "00000000-0000-4000-8000-0000000000ff"
+PHONE_A = "+919000000101"
+PHONE_B = "+919000000202"
+
+# Strings that exist only in B. Any of them in a response A receives is a leak,
+# whichever field carried it.
+B_NAME = "Bea Only-In-B"
+B_TRANSCRIPT = "assistant: Hello Bea.\nuser: my B-only transcript marker"
+B_SUMMARY = "Bea asked about the B-only course and wants a callback."
+B_DISPOSITION = "B Only Disposition"
 
 
-async def _lead_in_b(api: AsyncClient, tenants: TenantPair) -> str:
-    response = await api.post(
-        tenants.b.path("/leads"),
-        headers=tenants.b.owner.auth,
-        json={"values": {"name": "Bianca In B", "phone": _B_PHONE}},
+@dataclass(slots=True)
+class VoiceRecords:
+    """One workspace's voice data: a lead, a completed call, a mapping, a key."""
+
+    lead_id: str
+    call_id: str
+    execution_id: str
+    mapping_id: str
+    api_key: str
+    #: docs/16: a pending calling-number request, paid from the wallet.
+    request_id: str
+    #: docs/22: an AI call scheduled for later.
+    scheduled_id: str
+
+
+@pytest.fixture
+def bolna(wired_app: FastAPI) -> RecordingBolnaClient:
+    client = RecordingBolnaClient()
+    wired_app.state.bolna_client = client
+    wired_app.state.bolna_settings = BolnaSettings(
+        api_key=FAKE_BOLNA_KEY, base_url="https://api.bolna.invalid", agent_id=FAKE_AGENT_ID
     )
-    assert response.status_code == 201, response.text
-    return str(response.json()["id"])
+    return client
 
 
-async def _mapping_in_b(api: AsyncClient, tenants: TenantPair) -> str:
-    response = await api.post(
-        tenants.b.path("/voice/extraction-mappings"),
-        headers=tenants.b.owner.auth,
-        json={"disposition_name": "B's own disposition", "target_field_key": "name"},
+def _execution_body(
+    execution_id: str, *, phone: str, transcript: str, summary: str
+) -> dict[str, Any]:
+    return {
+        "id": execution_id,
+        "agent_id": FAKE_AGENT_ID,
+        "status": "completed",
+        "conversation_duration": 60,
+        "transcript": transcript,
+        "summary": summary,
+        "user_number": phone,
+        "telephony_data": {"to_number": phone, "call_type": "outbound", "duration": "60"},
+    }
+
+
+async def _populate(
+    api: AsyncClient,
+    session: AsyncSession,
+    fixture: WorkspaceFixture,
+    *,
+    name: str,
+    phone: str,
+    transcript: str,
+    summary: str,
+    disposition: str,
+) -> VoiceRecords:
+    """Real rows, made the way production makes them: trigger, then webhook."""
+    headers = fixture.owner.auth
+    lead = await api.post(
+        fixture.path("/leads"), headers=headers, json={"values": {"name": name, "phone": phone}}
     )
-    assert response.status_code == 201, response.text
-    return str(response.json()["id"])
+    assert lead.status_code == 201, lead.text
+    lead_id = lead.json()["id"]
 
-
-async def _key_in_b(api: AsyncClient, tenants: TenantPair) -> str:
-    templates = await api.get(
-        tenants.b.path("/settings/permission-templates"), headers=tenants.b.owner.auth
+    key = await api.post(
+        fixture.path("/settings/api-keys"),
+        headers=headers,
+        json={"name": "Bolna webhook", "permission_template_id": str(fixture.templates["Root"].id)},
     )
-    assert templates.status_code == 200, templates.text
-    created = await api.post(
-        tenants.b.path("/settings/api-keys"),
-        headers=tenants.b.owner.auth,
-        json={
-            "name": "B's voice webhook",
-            "permission_template_id": str(templates.json()[0]["id"]),
-        },
+    assert key.status_code == 201, key.text
+    api_key = str(key.json()["key"])
+
+    triggered = await api.post(
+        fixture.path("/voice/calls"), headers=headers, json={"lead_id": lead_id}
     )
-    assert created.status_code == 201, created.text
-    return str(created.json()["key"])
+    assert triggered.status_code == 200, triggered.text
+    execution_id = triggered.json()["execution_id"]
+
+    # Completed through the header-authenticated route, so the 404s below are
+    # refusals from a route that demonstrably works.
+    delivered = await api.post(
+        fixture.path("/voice/executions"),
+        headers={"X-API-Key": api_key},
+        json=_execution_body(execution_id, phone=phone, transcript=transcript, summary=summary),
+    )
+    assert delivered.status_code == 200, delivered.text
+    assert delivered.json()["status"] == "accepted"
+
+    mapping = await api.post(
+        fixture.path("/voice/extraction-mappings"),
+        headers=headers,
+        json={"disposition_name": disposition, "target_field_key": "name"},
+    )
+    assert mapping.status_code == 201, mapping.text
+
+    # A funded wallet and a number request (docs/16). After the call, so the
+    # call above stays unmetered and every earlier assertion is unchanged.
+    wallet = WalletService(ScopedSession(session, fixture.id), workspace=fixture.workspace)
+    await wallet.create(rate_per_minute=Decimal("10"))
+    await wallet.record(WalletTransactionKind.TOPUP, Decimal("2000"), note="t", recorded_by="t")
+    await session.commit()
+    requested = await api.post(
+        fixture.path("/voice/number-requests"), headers=headers, json={"region": name}
+    )
+    assert requested.status_code == 201, requested.text
+
+    scheduled = await api.post(
+        fixture.path("/voice/scheduled-calls"),
+        headers=headers,
+        json={"lead_id": lead_id, "due_at": "2030-01-02T10:00:00+05:30", "reason": name},
+    )
+    assert scheduled.status_code == 201, scheduled.text
+
+    return VoiceRecords(
+        lead_id=lead_id,
+        call_id=triggered.json()["call_id"],
+        execution_id=execution_id,
+        mapping_id=mapping.json()["id"],
+        api_key=api_key,
+        request_id=requested.json()["id"],
+        scheduled_id=scheduled.json()["id"],
+    )
 
 
-# --- 1. by direct id --------------------------------------------------------
+@pytest.fixture
+async def voice(
+    api: AsyncClient,
+    tenants: TenantPair,
+    bolna: RecordingBolnaClient,
+    db_session: AsyncSession,
+) -> tuple[VoiceRecords, VoiceRecords]:
+    """The same shapes of voice data in A and in B."""
+    a = await _populate(
+        api,
+        db_session,
+        tenants.a,
+        name="Arun In A",
+        phone=PHONE_A,
+        transcript="assistant: Hello Arun.\nuser: yes",
+        summary="Arun asked about fees.",
+        disposition="A Disposition",
+    )
+    b = await _populate(
+        api,
+        db_session,
+        tenants.b,
+        name=B_NAME,
+        phone=PHONE_B,
+        transcript=B_TRANSCRIPT,
+        summary=B_SUMMARY,
+        disposition=B_DISPOSITION,
+    )
+    return a, b
+
+
+def _ids(records: VoiceRecords) -> dict[str, str]:
+    return {
+        "lead_id": records.lead_id,
+        "call_id": records.call_id,
+        "mapping_id": records.mapping_id,
+        "request_id": records.request_id,
+        "scheduled_id": records.scheduled_id,
+    }
+
+
+def _assert_nothing_of_b(response: Response, tenants: TenantPair, b: VoiceRecords) -> None:
+    """Checked against the raw text, so a leak through any field fails."""
+    body = response.text
+    for leaked in (
+        str(tenants.b.id),
+        b.lead_id,
+        b.call_id,
+        b.execution_id,
+        b.mapping_id,
+        B_NAME,
+        PHONE_B,
+        "B-only",
+        B_DISPOSITION,
+    ):
+        assert leaked not in body, f"{response.request.url.path} leaked {leaked!r} from workspace B"
+
+
+async def _b_is_untouched(api: AsyncClient, tenants: TenantPair, b: VoiceRecords) -> None:
+    """B reads its own voice records back exactly as `_populate` left them."""
+    headers = tenants.b.owner.auth
+
+    context = await api.get(tenants.b.path(f"/voice/context/{b.lead_id}"), headers=headers)
+    assert context.status_code == 200, context.text
+    assert context.json()["last_call_summary"] == B_SUMMARY
+    assert context.json()["call_count"] == 1
+
+    call = await api.get(tenants.b.path(f"/voice/calls/{b.call_id}"), headers=headers)
+    assert call.status_code == 200, call.text
+    assert call.json()["transcript"] == B_TRANSCRIPT
+
+    calls = await api.get(tenants.b.path("/voice/calls"), headers=headers)
+    assert [item["id"] for item in calls.json()["items"]] == [b.call_id]
+
+    mapping = await api.get(
+        tenants.b.path(f"/voice/extraction-mappings/{b.mapping_id}"), headers=headers
+    )
+    assert mapping.status_code == 200, mapping.text
+    assert mapping.json()["disposition_name"] == B_DISPOSITION
+    assert mapping.json()["min_confidence"] == pytest.approx(0.70)
+
+    mappings = await api.get(tenants.b.path("/voice/extraction-mappings"), headers=headers)
+    assert [item["id"] for item in mappings.json()] == [b.mapping_id]
+
+    # docs/16: B's number request is still B's, still pending, still paid for.
+    requests = await api.get(tenants.b.path("/voice/number-requests"), headers=headers)
+    assert [(r["id"], r["status"]) for r in requests.json()["items"]] == [(b.request_id, "PENDING")]
+
+    # docs/15: nobody outside B can approve B's lead for AI calling.
+    lead = await api.get(tenants.b.path(f"/leads/{b.lead_id}"), headers=headers)
+    assert lead.status_code == 200, lead.text
+    assert lead.json()["voice_approved_at"] is None
+
+
+# --- 1. by direct id ---------------------------------------------------------
 
 
 @pytest.mark.parametrize(("method", "template"), VOICE_ID_ROUTES)
 async def test_a_voice_id_from_another_workspace_is_a_404(
-    api: AsyncClient, tenants: TenantPair, method: str, template: str
+    api: AsyncClient,
+    tenants: TenantPair,
+    voice: tuple[VoiceRecords, VoiceRecords],
+    method: str,
+    template: str,
 ) -> None:
-    """A's owner, A's path, B's ids."""
-    lead_id = await _lead_in_b(api, tenants)
-    mapping_id = await _mapping_in_b(api, tenants)
-    path = tenants.a.path(
-        template.format(call_id=_NOWHERE, lead_id=lead_id, mapping_id=mapping_id)
+    """A's owner, on A's own path, aims B's real lead, call and mapping ids."""
+    _, b = voice
+    response = await api.request(
+        method,
+        tenants.a.path(template.format(**_ids(b))),
+        headers=tenants.a.owner.auth,
+        json=_VOICE_BODIES.get(template),
     )
-    body = _VOICE_BODIES.get(template)
 
-    kwargs: dict[str, object] = {"headers": tenants.a.owner.auth}
-    if body is not None:
-        kwargs["json"] = body
+    assert response.status_code == 404, (
+        f"{method} {template} reached workspace B: {response.status_code} {response.text}"
+    )
+    assert response.json()["detail"]["code"] == "not_found"
+    _assert_nothing_of_b(response, tenants, b)
+    await _b_is_untouched(api, tenants, b)
 
-    response = await api.request(method, path, **kwargs)  # type: ignore[arg-type]
-    assert response.status_code == 404, f"{method} {template} leaked: {response.text}"
 
-
-async def test_a_mapping_id_from_b_is_indistinguishable_from_one_from_nowhere(
-    api: AsyncClient, tenants: TenantPair
+@pytest.mark.parametrize(
+    ("method", "template"),
+    [
+        *VOICE_ID_ROUTES,
+        *(("GET", route) for route in VOICE_COLLECTION_ROUTES),
+        *VOICE_COLLECTION_WRITE_ROUTES,
+        *VOICE_LOOKUP_ROUTES,
+        *VOICE_CATALOGUE_ROUTES,
+    ],
+)
+async def test_a_voice_route_under_another_workspace_s_path_is_a_404(
+    api: AsyncClient,
+    tenants: TenantPair,
+    voice: tuple[VoiceRecords, VoiceRecords],
+    method: str,
+    template: str,
 ) -> None:
-    """The oracle test.
+    """Consistent ids, wrong caller: A's owner on B's path, with valid bodies."""
+    _, b = voice
+    bodies: dict[str, dict[str, object]] = {
+        **_VOICE_BODIES,
+        "/voice/calls": {"lead_id": b.lead_id},
+        "/voice/calls/preview": {"lead_id": b.lead_id},
+    }
+    response = await api.request(
+        method,
+        tenants.b.path(template.format(**_ids(b))),
+        headers=tenants.a.owner.auth,
+        params={"phone": PHONE_B} if template == "/voice/context" else None,
+        json=bodies.get(template) if method != "GET" else None,
+    )
 
-    404 on a foreign id is only half the property. If a real-but-foreign id
-    answered differently from an invented one — a different code, a different
-    message — the pair of responses would still tell an attacker which ids are
-    real, which is the thing a 404 was chosen to avoid.
-    """
-    mapping_id = await _mapping_in_b(api, tenants)
+    assert response.status_code == 404, (
+        f"{method} {template} let a non-member into workspace B: {response.text}"
+    )
+    _assert_nothing_of_b(response, tenants, b)
+    await _b_is_untouched(api, tenants, b)
 
-    real = await api.get(
-        tenants.a.path(f"/voice/extraction-mappings/{mapping_id}"),
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "/voice/context/{lead_id}",
+        "/voice/calls/{call_id}",
+        "/voice/extraction-mappings/{mapping_id}",
+    ],
+)
+async def test_a_foreign_voice_id_reads_exactly_like_one_that_does_not_exist(
+    api: AsyncClient,
+    tenants: TenantPair,
+    voice: tuple[VoiceRecords, VoiceRecords],
+    template: str,
+) -> None:
+    """If the two answers differ at all, B's ids can be enumerated from A."""
+    _, b = voice
+    invented = str(uuid.uuid4())
+    foreign = await api.get(
+        tenants.a.path(template.format(**_ids(b))), headers=tenants.a.owner.auth
+    )
+    unknown = await api.get(
+        tenants.a.path(template.format(lead_id=invented, call_id=invented, mapping_id=invented)),
         headers=tenants.a.owner.auth,
     )
-    invented = await api.get(
-        tenants.a.path(f"/voice/extraction-mappings/{_NOWHERE}"),
-        headers=tenants.a.owner.auth,
-    )
 
-    assert real.status_code == invented.status_code == 404
-    assert real.json() == invented.json()
+    assert foreign.status_code == unknown.status_code == 404
+    assert foreign.json() == unknown.json()
 
 
-# --- 2. by list -------------------------------------------------------------
+# --- 2. by list --------------------------------------------------------------
 
 
 @pytest.mark.parametrize("route", VOICE_COLLECTION_ROUTES)
-async def test_voice_collections_never_show_another_workspaces_rows(
-    api: AsyncClient, tenants: TenantPair, route: str
+async def test_voice_collections_never_contain_another_workspace_s_rows(
+    api: AsyncClient,
+    tenants: TenantPair,
+    voice: tuple[VoiceRecords, VoiceRecords],
+    route: str,
 ) -> None:
-    """Checked against the raw response text, so a leak through an
-    unanticipated field still fails."""
-    await _lead_in_b(api, tenants)
-    await _mapping_in_b(api, tenants)
-    await api.put(
-        tenants.b.path("/voice/call-eligibility"),
-        headers=tenants.b.owner.auth,
-        json={"window": {"start": "01:00", "end": "02:00"}},
-    )
-
+    """A's list has A's row — so it is not empty by accident — and none of B's."""
+    a, b = voice
     response = await api.get(tenants.a.path(route), headers=tenants.a.owner.auth)
     assert response.status_code == 200, response.text
 
-    body = response.text
-    assert str(tenants.b.id) not in body
-    assert "B's own disposition" not in body
-    assert "Bianca In B" not in body
-    assert _B_PHONE not in body
-    # B's window, which A has not set. A's own gate must read as unconfigured
-    # rather than inheriting the neighbour's hours.
-    assert "01:00" not in body
+    payload = response.json()
+    items = payload["items"] if isinstance(payload, dict) else payload
+    own = {
+        "/voice/calls": a.call_id,
+        "/voice/number-requests": a.request_id,
+        "/voice/scheduled-calls": a.scheduled_id,
+    }.get(route, a.mapping_id)
+    assert [item["id"] for item in items] == [own]
+    _assert_nothing_of_b(response, tenants, b)
 
 
-# --- 3. by filter / reference -----------------------------------------------
+# --- 3. by reference ---------------------------------------------------------
 
 
-@pytest.mark.parametrize(("method", "route"), VOICE_COLLECTION_WRITE_ROUTES)
-async def test_voice_writes_under_a_foreign_workspace_path_return_404(
-    api: AsyncClient, tenants: TenantPair, method: str, route: str
+async def test_another_workspace_s_lead_id_filters_a_s_calls_to_nothing(
+    api: AsyncClient,
+    tenants: TenantPair,
+    voice: tuple[VoiceRecords, VoiceRecords],
 ) -> None:
-    """A's admin cannot configure, or place a call from, workspace B."""
-    body = dict(_VOICE_BODIES.get(route, {}))
-    if route == "/voice/calls":
-        body["lead_id"] = await _lead_in_b(api, tenants)
-
-    kwargs: dict[str, object] = {"headers": tenants.a.owner.auth}
-    if body:
-        kwargs["json"] = body
-
-    response = await api.request(method, tenants.b.path(route), **kwargs)  # type: ignore[arg-type]
-    assert response.status_code == 404, f"{method} {route} leaked: {response.text}"
-
-
-async def test_a_call_cannot_be_placed_to_another_workspaces_lead(
-    api: AsyncClient, tenants: TenantPair
-) -> None:
-    """The by-reference leak, and the one that would cost money.
-
-    The read is scoped but the foreign key might not be. A trigger in A naming
-    B's lead must not dial B's contact — and must not confirm the lead exists
-    by answering anything other than 404.
-    """
-    lead_id = await _lead_in_b(api, tenants)
-
-    response = await api.post(
+    """`?lead_id=` is a filter, so B's lead yields A's empty page — the same
+    page an invented id yields, so it says nothing about whether B's exists."""
+    _, b = voice
+    foreign = await api.get(
         tenants.a.path("/voice/calls"),
         headers=tenants.a.owner.auth,
-        json={"lead_id": lead_id},
+        params={"lead_id": b.lead_id},
     )
-    assert response.status_code == 404, response.text
-
-
-async def test_a_foreign_field_cannot_become_the_consent_field(
-    api: AsyncClient, tenants: TenantPair
-) -> None:
-    """A's gate must not be able to point at B's field.
-
-    If it could, A's calls would be gated on a value A cannot read, and
-    renaming a field in B would change who A is allowed to call.
-    """
-    response = await api.put(
-        tenants.a.path("/voice/call-eligibility"),
+    unknown = await api.get(
+        tenants.a.path("/voice/calls"),
         headers=tenants.a.owner.auth,
-        json={"consent_field_id": str(tenants.b.builtin_field_id)},
+        params={"lead_id": str(uuid.uuid4())},
     )
-    assert response.status_code == 404, response.text
+
+    assert foreign.status_code == unknown.status_code == 200
+    assert foreign.json()["total"] == 0
+    assert foreign.json() == unknown.json()
 
 
-async def test_a_foreign_field_cannot_be_an_extraction_target(
-    api: AsyncClient, tenants: TenantPair
+async def test_another_workspace_s_phone_number_is_not_a_lead_here(
+    api: AsyncClient,
+    tenants: TenantPair,
+    voice: tuple[VoiceRecords, VoiceRecords],
 ) -> None:
-    """Mappings address fields by key rather than id, which is its own
-    protection — a key is only ever resolved inside the caller's workspace, so
-    B's key either names A's own field or names nothing."""
-    response = await api.post(
-        tenants.a.path("/voice/extraction-mappings"),
-        headers=tenants.a.owner.auth,
-        json={"disposition_name": "Smuggled", "target_field_key": "not_a_field_in_a"},
-    )
-    assert response.status_code == 422, response.text
-
-
-# --- 4. by phone number -----------------------------------------------------
-
-
-async def test_another_workspaces_phone_number_is_not_a_lead_here(
-    api: AsyncClient, tenants: TenantPair
-) -> None:
-    """The voice surface's own leak shape.
-
-    `/voice/context` takes a number rather than an id, so an attacker needs no
-    uuid at all — just a phone number, which is the one identifier they are
-    most likely to already have. It must answer as though the number is
-    unknown, because in A it is.
-    """
-    await _lead_in_b(api, tenants)
-
-    response = await api.get(
+    """The phone lookup is the one a voice trigger has before it knows an id."""
+    _, b = voice
+    foreign = await api.get(
         tenants.a.path("/voice/context"),
         headers=tenants.a.owner.auth,
-        params={"phone": _B_PHONE},
+        params={"phone": PHONE_B},
     )
-    assert response.status_code == 404, response.text
-    assert "Bianca In B" not in response.text
+    unknown = await api.get(
+        tenants.a.path("/voice/context"),
+        headers=tenants.a.owner.auth,
+        params={"phone": "+919000000999"},
+    )
+
+    assert foreign.status_code == unknown.status_code == 404
+    assert foreign.json() == unknown.json()
+    _assert_nothing_of_b(foreign, tenants, b)
 
 
-# --- 5. by API key ----------------------------------------------------------
-
-
-async def test_a_voice_webhook_cannot_be_redirected_at_another_workspace(
-    api: AsyncClient, tenants: TenantPair
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"lead_id": "B"},
+        {"lead_id": "B", "followup": True},
+        {"phone": PHONE_B},
+    ],
+    ids=["by-lead-id", "follow-up-by-lead-id", "by-phone"],
+)
+async def test_a_call_cannot_be_placed_to_another_workspace_s_lead(
+    api: AsyncClient,
+    tenants: TenantPair,
+    voice: tuple[VoiceRecords, VoiceRecords],
+    bolna: RecordingBolnaClient,
+    body: dict[str, object],
 ) -> None:
-    """B's key under A's path.
-
-    The key is the authority and the path is checked against it, so a webhook
-    URL misconfigured — or rewritten — to name a different workspace fails
-    loudly rather than folding a finished call onto a stranger's lead.
-    """
-    secret = await _key_in_b(api, tenants)
+    """The most expensive leak on the surface: a paid call to B's customer,
+    carrying B's context, placed from A."""
+    _, b = voice
+    if body.get("lead_id") == "B":
+        body = {**body, "lead_id": b.lead_id}
+    calls_before = len(bolna.calls)
 
     response = await api.post(
-        tenants.a.path("/voice/executions"),
-        headers={"X-API-Key": secret},
-        json={
-            "execution_id": "smuggled-execution-1",
-            "status": "completed",
-            "lead_id": await _lead_in_b(api, tenants),
-        },
-    )
-    assert response.status_code in (403, 404), (
-        f"B's key wrote into A: {response.status_code} {response.text}"
+        tenants.a.path("/voice/calls"), headers=tenants.a.owner.auth, json=body
     )
 
+    assert response.status_code == 404, response.text
+    assert len(bolna.calls) == calls_before, "a call was placed to workspace B's lead"
+    _assert_nothing_of_b(response, tenants, b)
+    await _b_is_untouched(api, tenants, b)
 
-# --- 6. the extraction review queue (docs/18) -------------------------------
 
-
-@pytest.mark.parametrize(("method", "template"), REVIEW_ID_ROUTES)
-async def test_a_review_id_from_nowhere_is_a_404(
-    api: AsyncClient, tenants: TenantPair, method: str, template: str
+@pytest.mark.parametrize(
+    "body",
+    [{"lead_id": "B"}, {"phone": PHONE_B}],
+    ids=["by-lead-id", "by-phone"],
+)
+async def test_another_workspace_s_lead_cannot_be_previewed(
+    api: AsyncClient,
+    tenants: TenantPair,
+    voice: tuple[VoiceRecords, VoiceRecords],
+    body: dict[str, object],
 ) -> None:
-    """The decision routes write to a lead field, so a review id that is not
-    this workspace's must not be a way in.
+    """A preview is B's whole agent context — name, programme, last call's
+    summary — so it gets the same refusal as placing the call."""
+    _, b = voice
+    if body.get("lead_id") == "B":
+        body = {"lead_id": b.lead_id}
 
-    An invented id rather than one of B's, because queueing a row requires a
-    finished Bolna call and the property under test is the lookup, not the
-    fixture: `ScopedSession.get` is what makes both cases identical.
+    response = await api.post(
+        tenants.a.path("/voice/calls/preview"), headers=tenants.a.owner.auth, json=body
+    )
+
+    assert response.status_code == 404, response.text
+    _assert_nothing_of_b(response, tenants, b)
+
+
+# --- 4. the machine route ----------------------------------------------------
+
+
+@pytest.mark.parametrize("direction", ["a-key-on-b-path", "b-key-on-a-path"])
+async def test_a_key_cannot_deliver_to_another_workspace_s_path(
+    api: AsyncClient,
+    tenants: TenantPair,
+    voice: tuple[VoiceRecords, VoiceRecords],
+    direction: str,
+) -> None:
+    """The key is the authority; a path naming another workspace is a 404."""
+    a, b = voice
+    key, fixture = (
+        (a.api_key, tenants.b) if direction == "a-key-on-b-path" else (b.api_key, tenants.a)
+    )
+    response = await api.post(
+        fixture.path("/voice/executions"),
+        headers={"X-API-Key": key},
+        json=_execution_body(
+            str(uuid.uuid4()), phone=PHONE_B, transcript="smuggled", summary="smuggled"
+        ),
+    )
+
+    assert response.status_code == 404, response.text
+    _assert_nothing_of_b(response, tenants, b)
+    await _b_is_untouched(api, tenants, b)
+
+
+async def test_a_s_key_cannot_complete_another_workspace_s_execution(
+    api: AsyncClient,
+    tenants: TenantPair,
+    voice: tuple[VoiceRecords, VoiceRecords],
+) -> None:
+    """A valid key, a consistent path, and B's real execution id in the body.
+
+    The execution lookup is scoped, so B's id is simply unknown in A — and with
+    no lead of A's matching, the delivery is refused rather than attached to B's
+    call or to a guess.
     """
-    path = tenants.a.path(template.format(review_id=_NOWHERE))
-    response = await api.request(
-        method,
-        path,
-        headers=tenants.a.owner.auth,
-        json=_REVIEW_BODIES.get(template, {}),
+    a, b = voice
+    response = await api.post(
+        tenants.a.path("/voice/executions"),
+        headers={"X-API-Key": a.api_key},
+        json=_execution_body(
+            b.execution_id,
+            phone=PHONE_B,
+            transcript="assistant: overwritten from A",
+            summary="Overwritten from A.",
+        ),
     )
-    assert response.status_code == 404, f"{method} {template} answered {response.text}"
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["code"] == "unknown_execution"
+    _assert_nothing_of_b(response, tenants, b)
+    await _b_is_untouched(api, tenants, b)
 
 
-@pytest.mark.parametrize("route", REVIEW_COLLECTION_ROUTES)
-async def test_review_collections_under_a_foreign_path_are_a_404(
-    api: AsyncClient, tenants: TenantPair, route: str
+async def test_a_s_key_cannot_write_a_call_onto_another_workspace_s_lead(
+    api: AsyncClient,
+    tenants: TenantPair,
+    voice: tuple[VoiceRecords, VoiceRecords],
 ) -> None:
-    response = await api.get(tenants.b.path(route), headers=tenants.a.owner.auth)
-    assert response.status_code == 404, f"GET {route} leaked: {response.text}"
+    """`crm_lead_id` is how a webhook that beats its own trigger finds its lead.
 
-
-@pytest.mark.parametrize(("method", "route"), REVIEW_COLLECTION_WRITE_ROUTES)
-async def test_the_extraction_mode_cannot_be_set_in_another_workspace(
-    api: AsyncClient, tenants: TenantPair, method: str, route: str
-) -> None:
-    """Switching a neighbour out of review mode would make their next call
-    write to fields they had decided nothing may write to."""
-    response = await api.request(
-        method,
-        tenants.b.path(route),
-        headers=tenants.a.owner.auth,
-        json=_REVIEW_BODIES.get(route, {}),
+    It is resolved through A's scoped `LeadService`, so B's lead id is a 404 —
+    never a call log, a summary or an extraction written into B.
+    """
+    a, b = voice
+    body = _execution_body(
+        "exec-smuggled-0001",
+        phone="+919000000998",
+        transcript="assistant: written from A",
+        summary="Written from A.",
     )
-    assert response.status_code == 404, f"{method} {route} leaked: {response.text}"
+    body["user_data"] = {"crm_lead_id": b.lead_id, "crm_workspace_id": str(tenants.b.id)}
 
-
-async def test_the_mode_is_per_workspace(api: AsyncClient, tenants: TenantPair) -> None:
-    """B opting into review must not change what A's calls do."""
-    set_in_b = await api.put(
-        tenants.b.path("/voice/extraction-mode"),
-        headers=tenants.b.owner.auth,
-        json={"mode": "review"},
+    response = await api.post(
+        tenants.a.path("/voice/executions"), headers={"X-API-Key": a.api_key}, json=body
     )
-    assert set_in_b.status_code == 200, set_in_b.text
-    assert set_in_b.json()["mode"] == "review"
 
-    in_a = await api.get(
-        tenants.a.path("/voice/extraction-mode"), headers=tenants.a.owner.auth
-    )
-    assert in_a.status_code == 200, in_a.text
-    assert in_a.json()["mode"] == "auto_write", "B's mode reached A"
+    assert response.status_code == 404, response.text
+    assert response.json()["detail"]["code"] == "not_found"
+    _assert_nothing_of_b(response, tenants, b)
+    await _b_is_untouched(api, tenants, b)

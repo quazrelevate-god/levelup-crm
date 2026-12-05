@@ -132,7 +132,7 @@ class TestRendering:
         assert "1 extracted value was not applied" in rendered.message
 
     def test_a_queued_value_is_reported_apart_from_a_declined_one(self) -> None:
-        """Review mode (docs/18) is the only case producing both clauses.
+        """Review mode (docs/28) is the only case producing both clauses.
 
         They are separate sentences' worth of meaning: a queued value is
         somebody's job, a declined one is a note on the timeline. A single

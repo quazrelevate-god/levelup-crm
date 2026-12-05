@@ -1,5 +1,5 @@
 /**
- * The extraction review queue's queries (docs/18).
+ * The extraction review queue's queries (docs/28).
  *
  * Kept apart from `features/voice/api.ts` because the two serve different
  * people. That file is settings: an admin mapping dispositions to fields, read

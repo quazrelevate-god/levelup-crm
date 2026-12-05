@@ -248,7 +248,7 @@ def render(notification: Notification, *, projected: dict[str, Any] | None) -> R
         # values the way a field key could. Naming them would be a new leak
         # surface for no gain: the operator has to open the call to verify
         # anything anyway, and that page already projects per reader.
-        # `pending` is the review-mode half (docs/18): values queued for a
+        # `pending` is the review-mode half (docs/28): values queued for a
         # decision rather than declined. Also a count, for the same reason —
         # and the two are reported separately because only one of them is
         # somebody's job. A declined value is a note on the timeline; a queued

@@ -134,25 +134,32 @@ M9_TABLES = {"dashboards"}
 # than tenant data, because a person exists across workspaces.
 M11_TABLES = {"password_reset_tokens"}
 
-
-# The AI voice integration (`docs/06`, `docs/10`). Not a milestone in
-# `00-milestones.md`: it is the v2 differentiator CLAUDE.md names, and it
-# attaches to M10's event bus rather than extending the configuration engine.
-# A call execution is the durable record of one outbound attempt, a context is
-# what the agent was told, and a mapping is how an extracted answer finds a
-# field.
+# The voice integration (docs/09-13). Not an M-numbered milestone, and missing
+# from this list until the wallet work found it: the per-lead call digest, one
+# row per call attempt, and the admin's disposition-to-field mappings.
 VOICE_TABLES = {
-    "voice_call_executions",
     "voice_call_contexts",
+    "voice_call_executions",
     "voice_extraction_mappings",
+    # docs/22: AI calls the worker places later.
+    "voice_scheduled_calls",
 }
 
-# The extraction review queue (`docs/18`). Belongs to the voice integration
+# Prepaid AI-call wallets (docs/14): the balance and its append-only ledger.
+BILLING_TABLES = {"wallets", "wallet_transactions", "voice_number_requests"}
+#: docs/17: reference details the voice agent is told, chosen by rule.
+CALL_FACT_TABLES = {"call_fact_sets"}
+#: docs/18: connected apps, what they sent, workflows and their runs.
+AUTOMATION_TABLES = {"app_connections", "app_events", "workflows", "workflow_runs"}
+#: docs/19: what the platform operator did, across companies. Global, not tenant.
+OPERATOR_TABLES = {"operator_actions"}
+
+# The extraction review queue (`docs/28`). Belongs to the voice integration
 # but landed after it, and only exists for a workspace that opts out of
 # auto-write — so it is listed apart from `VOICE_TABLES` rather than inside it.
 EXTRACTION_REVIEW_TABLES = {"voice_extraction_reviews"}
 
-# In-app notifications (`docs/17`). One row per recipient per event, because
+# In-app notifications (`docs/27`). One row per recipient per event, because
 # per-person read state has nowhere else to live. It holds ids rather than a
 # rendered sentence, so what it says is assembled per reader.
 NOTIFICATION_TABLES = {"notifications"}
@@ -173,6 +180,10 @@ def test_the_schema_defines_exactly_the_tables_the_landed_milestones_own() -> No
         | M9_TABLES
         | M11_TABLES
         | VOICE_TABLES
+        | BILLING_TABLES
+        | CALL_FACT_TABLES
+        | AUTOMATION_TABLES
+        | OPERATOR_TABLES
         | NOTIFICATION_TABLES
         | EXTRACTION_REVIEW_TABLES
     )

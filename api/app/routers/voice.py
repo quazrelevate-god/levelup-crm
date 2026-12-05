@@ -27,28 +27,57 @@ The path for both is the one contract §5 froze:
 
 from __future__ import annotations
 
+import datetime as dt
+import logging
 import uuid
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Path, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
+from fastapi.responses import StreamingResponse
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.api_keys import ApiKeyScope, require_api_key, resolve_api_key
+from app.auth.deps import CurrentUser, get_current_user
+from app.auth.operator import is_platform_operator, require_platform_operator
 from app.dependencies import get_session
 from app.errors import api_error
+from app.fields.registry import FieldValueError, ValidationContext, normalise_phone
 from app.integrations.bolna import (
     BolnaClient,
     BolnaSettings,
     HttpxBolnaClient,
     bolna_settings_from,
 )
+from app.models.billing import VoiceNumberRequest
 from app.models.field import LeadField
+from app.models.lead import Lead
+from app.models.user import User
+from app.models.voice import VoiceScheduledCall
 from app.permissions import FieldProjectionService, FieldWriteFilter, load_grants
 from app.schemas.common import Page, PageParams, page_params
 from app.schemas.voice import (
+    AutoCallbackSetting,
+    BulkCallCreate,
+    BulkCallResult,
+    BulkCallStatus,
+    BulkCallStop,
+    BulkCallStopped,
     ExtractionRead,
+    NumberRequestCreate,
+    NumberRequestFulfil,
+    NumberRequestRead,
+    NumberRequestsRead,
+    ScheduledCallCreate,
+    ScheduledCallRead,
+    VoiceApprovalRead,
+    VoiceApprovalWrite,
     VoiceCallDetailRead,
+    VoiceCallingNumbersRead,
+    VoiceCallingNumbersWrite,
     VoiceCallLeadRef,
+    VoiceCallPreviewRead,
+    VoiceCallPreviewRequest,
     VoiceCallSummaryRead,
     VoiceCallTrigger,
     VoiceCallTriggerResult,
@@ -58,16 +87,29 @@ from app.schemas.voice import (
     VoiceInteraction,
     VoiceSummaryUpdate,
     VoiceSummaryUpdateResult,
+    VoiceVariableRead,
 )
-from app.services.leads import LeadService
+from app.services.call_facts import CallFactService
+from app.services.email import Outgoing, build_sender
+from app.services.leads import MAX_BULK_LEADS, LeadService, lead_visibility_clause
+from app.services.number_requests import NumberRequestService
 from app.services.program_context import ProgramContextService
+from app.services.scheduled_call_runner import calls_in_progress
+from app.services.scheduled_calls import ScheduledCallService
+from app.services.voice_approval import VoiceApprovalService
 from app.services.voice_calls import VoiceCallService
 from app.services.voice_context import VoiceContext, VoiceContextService
 from app.services.voice_eligibility import EligibilityService
 from app.services.voice_followup import VoiceFollowupService
 from app.services.voice_history import CallWithLead, VoiceCallHistoryService
+from app.services.voice_hours import parse_calling_hours
 from app.services.voice_postcall import CallSummarizer, extractions_from_payload
-from app.tenancy.scoping import WorkspaceScope, require_workspace
+from app.services.voice_recordings import call_ending, open_recording, recording_url
+from app.services.voice_settings import read_auto_callback, write_auto_callback
+from app.services.voice_variables import variable_catalogue
+from app.tenancy.scoping import WorkspaceScope, require_workspace, require_workspace_admin
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["voice"])
 
@@ -195,6 +237,9 @@ async def _voice_call_service(
         match_by_phone=request.app.state.settings.bolna_match_by_phone,
         create_missing_leads=request.app.state.settings.bolna_create_missing_leads,
         program_context=ProgramContextService(request.app.state.settings.kb_base_url),
+        calling_hours=parse_calling_hours(request.app.state.settings.voice_calling_hours),
+        # `app.state.clock` is the test seam, like `bolna_client`.
+        clock=getattr(request.app.state, "clock", None),
     )
 
 
@@ -284,6 +329,247 @@ async def update_voice_summary(
     return VoiceSummaryUpdateResult(context=_to_read(context), written=written)
 
 
+# --- calling numbers (docs/16) ----------------------------------------------
+
+
+@router.get(
+    "/voice/calling-numbers",
+    response_model=VoiceCallingNumbersRead,
+    summary="The numbers this workspace's AI calls go out from",
+)
+async def get_calling_numbers(
+    request: Request,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace_admin)],
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> VoiceCallingNumbersRead:
+    return VoiceCallingNumbersRead(
+        numbers=list(scope.workspace.voice_calling_numbers or []),
+        editable=is_platform_operator(request.app.state.settings, current_user),
+    )
+
+
+@router.put(
+    "/voice/calling-numbers",
+    response_model=VoiceCallingNumbersRead,
+    summary="Set the calling numbers, in rotation order (operator only)",
+)
+async def set_calling_numbers(
+    payload: VoiceCallingNumbersWrite,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace)],
+    _operator: Annotated[CurrentUser, Depends(require_platform_operator)],
+) -> VoiceCallingNumbersRead:
+    """The numbers are bought in the operator's Bolna account, so they are the
+    operator's to assign. Swapping a number flagged as spam is one save: the
+    next call goes out from the new list, no deploy and no agent change.
+    """
+    context = ValidationContext(
+        default_country_code=scope.workspace.default_country_code,
+        currency=scope.workspace.currency,
+        timezone=scope.workspace.timezone,
+    )
+    numbers: list[str] = []
+    for raw in payload.numbers:
+        if not raw.strip():
+            continue
+        try:
+            normalised = normalise_phone(raw, context)
+        except FieldValueError as exc:
+            raise api_error(422, "invalid_calling_number", f"{raw!r}: {exc.message}") from exc
+        if normalised and normalised not in numbers:
+            numbers.append(normalised)
+    scope.workspace.voice_calling_numbers = numbers
+    await scope.session.commit()
+    return VoiceCallingNumbersRead(numbers=numbers, editable=True)
+
+
+# --- number requests (docs/16) ----------------------------------------------
+
+
+def _request_read(row: VoiceNumberRequest) -> NumberRequestRead:
+    return NumberRequestRead(
+        id=row.id,
+        status=row.status,
+        region=row.region,
+        note=row.note,
+        monthly_price=f"{row.monthly_price:.2f}",
+        currency=row.currency,
+        phone_number=row.phone_number,
+        paid_until=row.paid_until,
+        created_at=row.created_at,
+        fulfilled_at=row.fulfilled_at,
+        cancelled_at=row.cancelled_at,
+    )
+
+
+@router.get(
+    "/voice/number-requests",
+    response_model=NumberRequestsRead,
+    summary="This workspace's calling-number requests and rentals",
+)
+async def list_number_requests(
+    request: Request,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace_admin)],
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> NumberRequestsRead:
+    """Charges any rent that has fallen due first, so the list is current."""
+    service = NumberRequestService(scope.session, workspace=scope.workspace)
+    await service.settle_due()
+    await scope.session.commit()
+    settings = request.app.state.settings
+    return NumberRequestsRead(
+        items=[_request_read(row) for row in await service.list()],
+        monthly_price=f"{settings.voice_number_monthly_price:.2f}",
+        currency=scope.workspace.currency,
+        is_operator=is_platform_operator(settings, current_user),
+    )
+
+
+@router.post(
+    "/voice/number-requests",
+    response_model=NumberRequestRead,
+    status_code=201,
+    summary="Request a calling number; the first 30 days come from the wallet",
+)
+async def create_number_request(
+    payload: NumberRequestCreate,
+    request: Request,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace_admin)],
+) -> NumberRequestRead:
+    """A client can only ask. The operator buys the number and fulfils it.
+
+    402 when the wallet cannot cover the first 30 days; 404
+    `wallet_not_configured` when the workspace has no wallet. Either way,
+    nothing is recorded.
+    """
+    settings = request.app.state.settings
+    service = NumberRequestService(scope.session, workspace=scope.workspace)
+    row = await service.request(
+        price=settings.voice_number_monthly_price,
+        region=payload.region,
+        note=payload.note,
+        requested_by_id=scope.membership_id,
+    )
+    await scope.session.commit()
+    await _tell_operator_about(request, scope.workspace.name, row)
+    return _request_read(row)
+
+
+@router.post(
+    "/voice/number-requests/{request_id}/fulfil",
+    response_model=NumberRequestRead,
+    summary="Fulfil a request with the number bought in Bolna (operator only)",
+)
+async def fulfil_number_request(
+    request_id: uuid.UUID,
+    payload: NumberRequestFulfil,
+    request: Request,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace)],
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> NumberRequestRead:
+    service = NumberRequestService(scope.session, workspace=scope.workspace)
+    # Found first, then authorised: another workspace's request id is a 404
+    # like every foreign id, never an "operator only" that confirms nothing.
+    await service.get(request_id)
+    _require_operator(request, current_user)
+    row = await service.fulfil(request_id, payload.phone_number)
+    await scope.session.commit()
+    return _request_read(row)
+
+
+@router.post(
+    "/voice/number-requests/{request_id}/cancel",
+    response_model=NumberRequestRead,
+    summary="Cancel: refund a pending request, or release a rented number (operator only)",
+)
+async def cancel_number_request(
+    request_id: uuid.UUID,
+    request: Request,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace)],
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
+) -> NumberRequestRead:
+    service = NumberRequestService(scope.session, workspace=scope.workspace)
+    # Found first, then authorised: another workspace's request id is a 404
+    # like every foreign id, never an "operator only" that confirms nothing.
+    await service.get(request_id)
+    _require_operator(request, current_user)
+    row = await service.cancel(request_id)
+    await scope.session.commit()
+    return _request_read(row)
+
+
+def _require_operator(request: Request, user: CurrentUser) -> None:
+    if not is_platform_operator(request.app.state.settings, user):
+        raise api_error(
+            403,
+            "operator_only",
+            "Only the platform operator can do this. Contact your account manager.",
+        )
+
+
+async def _tell_operator_about(
+    request: Request, workspace_name: str, row: VoiceNumberRequest
+) -> None:
+    """Email the operator that a number is waiting to be bought. Best effort:
+    a mail failure never undoes a request the client has already paid for."""
+    settings = request.app.state.settings
+    recipients = tuple(settings.platform_operator_emails)
+    if not recipients:
+        return
+    sender = getattr(request.app.state, "email_sender", None) or build_sender(settings)
+    wish = f" from {row.region}" if row.region else ""
+    try:
+        await sender.send(
+            Outgoing(
+                to=recipients,
+                subject=f"{workspace_name} requested a calling number",
+                body=(
+                    f"{workspace_name} requested a calling number{wish} and paid "
+                    f"{row.currency} {row.monthly_price:.2f} for the first 30 days.\n\n"
+                    + (f"Their note: {row.note}\n\n" if row.note else "")
+                    + "Buy a number in Bolna (Phone numbers), then fulfil the request in the CRM "
+                    "under Settings > Calling numbers."
+                ),
+            )
+        )
+    except Exception:
+        logger.exception("number_request_email.failed", extra={"request": str(row.id)})
+
+
+# --- approval for AI calling (docs/15) -------------------------------------
+
+
+@router.put(
+    "/voice/approvals/{lead_id}",
+    response_model=VoiceApprovalRead,
+    summary="Approve a lead for AI calling, or remove the approval",
+)
+async def set_voice_approval(
+    lead_id: uuid.UUID,
+    payload: VoiceApprovalWrite,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace)],
+    leads: Annotated[LeadService, Depends(_lead_service)],
+) -> VoiceApprovalRead:
+    """Gated on `calling.log_calls`, the same flag that lets a member place a
+    call: approving a lead for calling is deciding that it will be called.
+
+    `get_lead` applies the caller's lead visibility, so a lead they cannot see
+    is a 404 here exactly as it is everywhere else.
+    """
+    _require(scope, "log_calls")
+    lead = await leads.get_lead(lead_id)
+    changed = await VoiceApprovalService(scope.session, actor_id=scope.membership_id).set_approved(
+        lead, approved=payload.approved
+    )
+    await scope.session.commit()
+    return VoiceApprovalRead(
+        lead_id=lead.id,
+        approved=lead.voice_approved_at is not None,
+        approved_at=lead.voice_approved_at,
+        approved_by_id=lead.voice_approved_by_id,
+        changed=changed,
+    )
+
+
 # --- outbound trigger (Phase 2) --------------------------------------------
 
 
@@ -331,7 +617,9 @@ async def trigger_voice_call(
             raise api_error(422, "followup_not_available", readiness.reason or "")
         purpose = readiness.purpose
 
-    outcome = await calls.trigger(lead, agent_id=payload.agent_id, purpose=purpose)
+    outcome = await calls.trigger(
+        lead, agent_id=payload.agent_id, purpose=purpose, test_phone=payload.test_phone
+    )
     row = outcome.execution
     return VoiceCallTriggerResult(
         call_id=row.id,
@@ -347,7 +635,81 @@ async def trigger_voice_call(
         previous_call_summary=outcome.context.last_call_summary,
         call_count=outcome.context.call_count,
         error=outcome.error,
+        is_test=row.is_test,
     )
+
+
+@router.post(
+    "/voice/calls/preview",
+    response_model=VoiceCallPreviewRead,
+    summary="What a call to this lead would send the agent — nothing is called",
+)
+async def preview_voice_call(
+    payload: VoiceCallPreviewRequest,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace)],
+    calls: Annotated[VoiceCallService, Depends(_voice_call_service)],
+) -> VoiceCallPreviewRead:
+    """Every variable and its value, exactly as a real call would build them.
+
+    Same gate as placing a call (`calling.log_calls`), because it shows the
+    same data. Writes nothing and contacts nobody, so it is safe to use as
+    often as needed — before a pilot, after editing a lead, while tuning the
+    agent's script.
+    """
+    _require(scope, "log_calls")
+    lead = await calls.resolve_lead(lead_id=payload.lead_id, phone=payload.phone)
+    purpose = None
+    if payload.followup:
+        readiness = await VoiceFollowupService(scope.session).readiness(lead.id)
+        if not readiness.allowed:
+            raise api_error(422, "followup_not_available", readiness.reason or "")
+        purpose = readiness.purpose
+    preview = await calls.preview(lead, purpose=purpose)
+    return VoiceCallPreviewRead(
+        lead_id=preview.lead_id,
+        recipient_phone=preview.recipient_phone,
+        agent_id=preview.agent_id,
+        user_data=preview.user_data,
+        blank_variables=preview.blank_variables,
+        previous_call_summary=preview.previous_call_summary,
+        call_count=preview.call_count,
+    )
+
+
+@router.get(
+    "/voice/variables",
+    response_model=list[VoiceVariableRead],
+    summary="Every variable an agent's prompt can use, and what it holds",
+)
+async def list_voice_variables(
+    scope: Annotated[WorkspaceScope, Depends(require_workspace)],
+) -> list[VoiceVariableRead]:
+    """The workspace's own fields the caller may see, then the reserved ones.
+
+    Written `{name}` in the agent's prompt. Gated on `calling.view_call_history`.
+    """
+    _require(scope, "view_call_history")
+    rows = await scope.session.execute(
+        scope.session.select(LeadField).order_by(LeadField.sort_order)
+    )
+    fields = list(rows.scalars().all())
+    projection = await scope.projection()
+    visible = projection.visible_field_keys([field.key for field in fields])
+    return [
+        VoiceVariableRead(
+            name=item.name,
+            kind=item.kind,
+            label=item.label,
+            description=item.description,
+            always_sent=item.always_sent,
+            field_type=item.field_type,
+        )
+        for item in variable_catalogue(
+            fields,
+            visible,
+            await CallFactService(scope.session, workspace=scope.workspace).catalogue(),
+        )
+    ]
 
 
 # --- reading past calls (docs/13 §6) ---------------------------------------
@@ -379,6 +741,7 @@ def _lead_ref(entry: CallWithLead) -> VoiceCallLeadRef:
 
 def _call_summary(entry: CallWithLead) -> VoiceCallSummaryRead:
     call = entry.call
+    ending = call_ending(call)
     return VoiceCallSummaryRead(
         id=call.id,
         lead=_lead_ref(entry),
@@ -392,6 +755,11 @@ def _call_summary(entry: CallWithLead) -> VoiceCallSummaryRead:
         created_at=call.created_at,
         dispatched_at=call.dispatched_at,
         completed_at=call.completed_at,
+        is_test=call.is_test,
+        has_recording=recording_url(call) is not None,
+        hangup_by=ending.hangup_by,
+        hangup_reason=ending.hangup_reason,
+        ring_seconds=ending.ring_seconds,
     )
 
 
@@ -461,6 +829,7 @@ async def get_voice_call(
     return VoiceCallDetailRead(
         **base.model_dump(),
         recipient_phone=call.recipient_phone,
+        caller_phone=call.caller_phone,
         transcript=call.transcript,
         extracted_data=extracted,
         extractions=[
@@ -516,6 +885,42 @@ async def _api_key_lead_service(scope: ApiKeyScope) -> LeadService:
     )
 
 
+@router.get(
+    "/voice/calls/{call_id}/recording",
+    response_class=StreamingResponse,
+    summary="Play one call's recording (streamed through the CRM)",
+)
+async def get_voice_call_recording(
+    call_id: uuid.UUID,
+    request: Request,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace)],
+    history: Annotated[VoiceCallHistoryService, Depends(_history_service)],
+) -> StreamingResponse:
+    """The audio, for whoever may see the call — never Bolna's open link.
+
+    Same permission and the same 404 for another workspace's call as the call
+    page itself. Cached privately by the browser only, so replaying is quick
+    and nothing in between keeps a copy.
+    """
+    _require(scope, "view_call_history")
+    entry = await history.get_call(call_id)
+    url = recording_url(entry.call)
+    if url is None:
+        raise api_error(404, "no_recording", "This call has no recording")
+    stream = await open_recording(
+        url,
+        hosts=request.app.state.settings.voice_recording_hosts,
+        transport=getattr(request.app.state, "recording_transport", None),
+    )
+    headers = {
+        "Cache-Control": "private, max-age=3600",
+        "Content-Disposition": f'inline; filename="call-{call_id}.mp3"',
+    }
+    if stream.length:
+        headers["Content-Length"] = stream.length
+    return StreamingResponse(stream.chunks(), media_type=stream.media_type, headers=headers)
+
+
 @executions_router.post(
     "/voice/executions",
     response_model=VoiceExecutionResult,
@@ -548,6 +953,58 @@ async def receive_voice_execution(
         raise api_error(404, "not_found", "Workspace not found")
 
     return await _process_execution(scope, payload, request)
+
+
+@bolna_router.get(
+    "/voice/bolna/lookup",
+    summary="Who is calling: the agent's variables for an inbound caller (docs/16)",
+)
+async def bolna_caller_lookup(
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    contact_number: Annotated[str, Query(min_length=3, max_length=32)],
+) -> dict[str, Any]:
+    """Bolna's caller identification (`ingest_source_config`, Internal API).
+
+    When a lead rings one of the workspace's numbers, Bolna asks here before
+    the agent speaks, and merges the answer into the call's variables. The
+    answer is exactly what an outbound call to that lead would carry — built by
+    the same preview the lead panel uses — marked `crm_call_direction:
+    inbound`, so the agent greets a returning lead by name and with their
+    history instead of as a stranger.
+
+    Authenticated by a CRM API key as a Bearer token, which is how Bolna's
+    lookup sends it. The key's permission template decides which fields reach
+    the agent, as on every machine path. An unknown or unreadable number is not
+    an error: the caller simply gets no personal details.
+    """
+    header = request.headers.get("authorization", "")
+    presented = header[7:].strip() if header.lower().startswith("bearer ") else None
+    scope = await resolve_api_key(request, session, presented)
+    leads = await _api_key_lead_service(scope)
+    context = VoiceContextService(
+        scope.session,
+        workspace=scope.workspace,
+        leads=leads,
+        visible_membership_ids=frozenset(),
+        sees_all=True,
+        actor_id=None,
+    )
+    try:
+        lead = await context.find_lead_by_phone(contact_number)
+    except HTTPException:
+        return {"crm_call_direction": "inbound"}
+    service = VoiceCallService(
+        scope.session,
+        workspace=scope.workspace,
+        leads=leads,
+        context=context,
+        client=bolna_client(request),
+        config=bolna_config(request),
+        actor_id=None,
+    )
+    preview = await service.preview(lead)
+    return {**preview.user_data, "crm_call_direction": "inbound"}
 
 
 async def _process_execution(
@@ -653,3 +1110,254 @@ async def receive_bolna_webhook(
 
     scope = await resolve_api_key(request, session, webhook_key)
     return await _process_execution(scope, payload, request)
+
+
+# --- scheduled AI calls (docs/22) --------------------------------------------
+
+
+def _scheduled_service(request: Request, scope: WorkspaceScope) -> ScheduledCallService:
+    return ScheduledCallService(
+        scope.session,
+        workspace=scope.workspace,
+        actor_id=scope.membership_id,
+        hours=parse_calling_hours(request.app.state.settings.voice_calling_hours),
+    )
+
+
+def _scheduled_read(row: VoiceScheduledCall, lead: Lead) -> ScheduledCallRead:
+    name = (lead.values or {}).get("name")
+    return ScheduledCallRead(
+        id=row.id,
+        lead_id=row.lead_id,
+        lead_name=str(name) if name else lead.identity_value,
+        due_at=row.due_at,
+        status=row.status,
+        source=row.source,
+        purpose=row.purpose,
+        reason=row.reason,
+        call_id=row.call_id,
+        attempts=row.attempts,
+        last_error=row.last_error,
+        created_at=row.created_at,
+    )
+
+
+@router.get(
+    "/voice/scheduled-calls",
+    response_model=Page[ScheduledCallRead],
+    summary="AI calls waiting to be placed (or one lead's, any status)",
+)
+async def list_scheduled_calls(
+    request: Request,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace)],
+    leads: Annotated[LeadService, Depends(_lead_service)],
+    params: Annotated[PageParams, Depends(page_params)],
+    lead_id: Annotated[uuid.UUID | None, Query()] = None,
+    upcoming_only: Annotated[bool, Query()] = True,
+) -> Page[ScheduledCallRead]:
+    _require(scope, "view_call_history")
+    if lead_id is not None:
+        await leads.get_lead(lead_id)  # 404 for a lead this caller cannot see
+    rows, total = await _scheduled_service(request, scope).list_calls(
+        lead_id=lead_id,
+        statuses=("PENDING", "PLACING") if upcoming_only else None,
+        limit=params.limit,
+        offset=params.offset,
+    )
+    visible = []
+    for row, lead in rows:
+        if (
+            lead_id is None
+            and not scope.sees_all_members
+            and lead.assignee_id not in (scope.visible_membership_ids)
+        ):
+            continue
+        visible.append(_scheduled_read(row, lead))
+    return Page(items=visible, total=total, limit=params.limit, offset=params.offset)
+
+
+@router.post(
+    "/voice/scheduled-calls",
+    response_model=ScheduledCallRead,
+    status_code=201,
+    summary="Schedule an AI call for later",
+)
+async def create_scheduled_call(
+    payload: ScheduledCallCreate,
+    request: Request,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace)],
+    leads: Annotated[LeadService, Depends(_lead_service)],
+) -> ScheduledCallRead:
+    _require(scope, "log_calls")
+    lead = await leads.get_lead(payload.lead_id)
+    if payload.due_at.tzinfo is None:
+        raise api_error(422, "naive_time", "Send the time with its timezone")
+    row = await _scheduled_service(request, scope).schedule(
+        lead, due_at=payload.due_at, source="MANUAL", reason=payload.reason
+    )
+    await scope.session.commit()
+    await scope.session.refresh(row)
+    await scope.session.refresh(lead)
+    return _scheduled_read(row, lead)
+
+
+@router.post(
+    "/voice/scheduled-calls/bulk",
+    response_model=BulkCallResult,
+    status_code=201,
+    summary="Call the selected leads with AI now — a few at a time, the rest queued",
+)
+async def bulk_ai_call(
+    payload: BulkCallCreate,
+    request: Request,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace)],
+    leads: Annotated[LeadService, Depends(_lead_service)],
+) -> BulkCallResult:
+    """Queue the leads for the worker, which keeps `voice_max_parallel_calls`
+    going and starts the next as each one ends (docs/23).
+
+    Nothing is dialled from this request: a bulk call of 300 leads placed
+    inline would hold the request open for minutes and pile every call onto
+    Bolna at once.
+    """
+    _require(scope, "log_calls")
+    if len(payload.lead_ids) > MAX_BULK_LEADS:  # pragma: no cover - the schema caps it
+        raise api_error(422, "bulk_limit_exceeded", f"At most {MAX_BULK_LEADS} leads at once")
+    found = await leads.visible_leads(payload.lead_ids)
+    result = await _scheduled_service(request, scope).queue_bulk(found, now=dt.datetime.now(dt.UTC))
+    await scope.session.commit()
+    return BulkCallResult(
+        queued=result.queued,
+        already_waiting=result.already_waiting,
+        never_call=result.never_call,
+        not_found=len(set(payload.lead_ids)) - len(found),
+        starts_at=result.starts_at,
+        at_once=request.app.state.settings.voice_max_parallel_calls,
+    )
+
+
+@router.get(
+    "/voice/scheduled-calls/bulk",
+    response_model=BulkCallStatus,
+    summary="How far the bulk AI call has got",
+)
+async def bulk_ai_call_status(
+    request: Request,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace)],
+) -> BulkCallStatus:
+    _require(scope, "log_calls")
+    waiting = select(VoiceScheduledCall.id).where(
+        VoiceScheduledCall.workspace_id == scope.workspace.id,
+        VoiceScheduledCall.source == "BULK",
+        VoiceScheduledCall.status == "PENDING",
+    )
+    clause = lead_visibility_clause(
+        sees_all=scope.sees_all_members, visible=scope.visible_membership_ids
+    )
+    if clause is not None:
+        waiting = waiting.join(Lead, Lead.id == VoiceScheduledCall.lead_id).where(clause)
+    count = await scope.session.execute(select(func.count()).select_from(waiting.subquery()))
+    return BulkCallStatus(
+        waiting=int(count.scalar_one()),
+        on_calls=await calls_in_progress(scope.session, dt.datetime.now(dt.UTC)),
+        at_once=request.app.state.settings.voice_max_parallel_calls,
+    )
+
+
+@router.post(
+    "/voice/scheduled-calls/bulk/stop",
+    response_model=BulkCallStopped,
+    summary="Stop the bulk AI calls still waiting their turn",
+)
+async def stop_bulk_ai_call(
+    payload: BulkCallStop,
+    request: Request,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace)],
+    leads: Annotated[LeadService, Depends(_lead_service)],
+) -> BulkCallStopped:
+    """Calls already going finish; only the waiting ones are cancelled."""
+    _require(scope, "log_calls")
+    lead_ids = payload.lead_ids
+    if not scope.sees_all_members:
+        # Only the leads this caller can see — someone else's queue is theirs.
+        if lead_ids is None:
+            rows = await scope.session.execute(
+                select(VoiceScheduledCall.lead_id).where(
+                    VoiceScheduledCall.workspace_id == scope.workspace.id,
+                    VoiceScheduledCall.source == "BULK",
+                    VoiceScheduledCall.status == "PENDING",
+                )
+            )
+            lead_ids = list(rows.scalars())
+        lead_ids = [lead.id for lead in await leads.visible_leads(lead_ids)]
+    user = await scope.session.raw.get(User, scope.membership.user_id)
+    who = user.full_name if user else "a team member"
+    cancelled = await _scheduled_service(request, scope).cancel_bulk(
+        lead_ids=lead_ids, why=f"stopped by {who}"
+    )
+    await scope.session.commit()
+    return BulkCallStopped(cancelled=cancelled)
+
+
+@router.delete(
+    "/voice/scheduled-calls/{scheduled_id}",
+    response_model=ScheduledCallRead,
+    summary="Cancel a scheduled AI call",
+)
+async def cancel_scheduled_call(
+    scheduled_id: uuid.UUID,
+    request: Request,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace)],
+    leads: Annotated[LeadService, Depends(_lead_service)],
+) -> ScheduledCallRead:
+    _require(scope, "log_calls")
+    service = _scheduled_service(request, scope)
+    row = await service.get(scheduled_id)
+    lead = await leads.get_lead(row.lead_id)  # 404 for a lead this caller cannot see
+    user = await scope.session.raw.get(User, scope.membership.user_id)
+    who = user.full_name if user else "a team member"
+    row = await service.cancel(scheduled_id, why=f"cancelled by {who}")
+    await scope.session.commit()
+    await scope.session.refresh(row)
+    await scope.session.refresh(lead)
+    return _scheduled_read(row, lead)
+
+
+@router.get(
+    "/settings/voice-auto-callback",
+    response_model=AutoCallbackSetting,
+    summary="Whether callbacks a lead asks for are booked automatically",
+)
+async def get_auto_callback(
+    scope: Annotated[WorkspaceScope, Depends(require_workspace_admin)],
+) -> AutoCallbackSetting:
+    enabled, key = read_auto_callback(scope.workspace.settings)
+    raw = (scope.workspace.settings or {}).get("voice_auto_callback") or {}
+    return AutoCallbackSetting(enabled=enabled, field_key=key or raw.get("field_key"))
+
+
+@router.put(
+    "/settings/voice-auto-callback",
+    response_model=AutoCallbackSetting,
+    summary="Switch automatic callbacks on or off, and say which field holds the time",
+)
+async def put_auto_callback(
+    payload: AutoCallbackSetting,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace_admin)],
+) -> AutoCallbackSetting:
+    if payload.enabled and not payload.field_key:
+        raise api_error(422, "field_required", "Choose the field that holds the callback time")
+    if payload.field_key:
+        exists = (
+            await scope.session.execute(
+                scope.session.select(LeadField).where(LeadField.key == payload.field_key)
+            )
+        ).scalar_one_or_none()
+        if exists is None:
+            raise api_error(422, "unknown_field", f"No field called {payload.field_key!r}")
+    settings = write_auto_callback(
+        scope.workspace.settings, enabled=payload.enabled, field_key=payload.field_key
+    )
+    scope.workspace.settings = settings
+    await scope.session.commit()
+    return AutoCallbackSetting(enabled=payload.enabled, field_key=payload.field_key)
