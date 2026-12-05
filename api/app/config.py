@@ -121,6 +121,11 @@ class Settings(BaseSettings):
     smtp_use_tls: bool = True
     smtp_from_address: str = "no-reply@example.invalid"
     smtp_timeout_seconds: float = 15.0
+    #: Set this and mail goes out over HTTPS through Resend instead of SMTP,
+    #: which is the only thing that works on a platform that blocks outbound
+    #: SMTP ports (Railway does). Takes precedence over `smtp_host`: if both
+    #: are set, SMTP is the one that was tried and failed.
+    resend_api_key: str | None = None
 
     # --- Bolna voice integration (Phase 2) ---------------------------------
     # A deployment credential, so it lives here rather than in a workspace row:

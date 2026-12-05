@@ -235,7 +235,29 @@ the boundary; the frontend's is decoration.**
 
 ---
 
-## 9. Not done
+## 9. Getting the code delivered
+
+Signup is useless if the mail does not arrive, and on a managed platform
+**SMTP does not arrive**. Railway blocks outbound SMTP ports — `smtplib` fails
+with `OSError: [Errno 101] Network is unreachable` while opening the socket to
+`smtp.gmail.com:587`, before any password is offered. That error reads exactly
+like a wrong password, and on this project it was diagnosed as one twice: once
+as a missing `SMTP_PASSWORD`, once as missing IPv6 egress. Neither was it.
+Enabling IPv6 egress and redeploying changed nothing, which is what ruled it
+out.
+
+So production sets `RESEND_API_KEY` and mail goes over HTTPS, which is not
+blocked, because it is how everything else reaches its API. `SmtpEmailSender`
+stays for self-hosting and anywhere port 587 is open; `build_sender` prefers
+Resend when both are configured, on the reasoning that a deployment with both
+is one where SMTP was tried and did not work.
+
+`tests/test_email_senders.py` pins which sender a given configuration
+produces, because that is the part that was repeatedly guessed at.
+
+---
+
+## 10. Not done
 
 - **No domain allow-list.** A deployment that wants "anyone at @acme.com joins
   the Acme workspace" wants a different feature — that one *does* join an
