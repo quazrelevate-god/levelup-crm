@@ -220,6 +220,28 @@ class Settings(BaseSettings):
     #: disabled signup is a 403, never merely a hidden button.
     signup_enabled: bool = False
 
+    #: Whether signup proves the address with an emailed code before creating
+    #: anything. **Off**, which is the weaker of the two and is deliberate.
+    #:
+    #: On, signup is two steps: a pending row, a six-digit code, and the
+    #: account exists only once the code comes back. That proves the person
+    #: can read mail at the address they typed, and it is the only thing that
+    #: does.
+    #:
+    #: Off, the form creates the account outright. Nobody waits for mail, and
+    #: a deployment whose mail does not send — no `RESEND_API_KEY`, SMTP ports
+    #: blocked — still has a working signup instead of one that strands every
+    #: caller on a code that never arrives. The costs are real and there are
+    #: two: **an address is never proved**, so anybody can register one they
+    #: do not own; and because the response must then tell the caller that an
+    #: address is taken (otherwise the form asks them to sign in with a
+    #: password that was never set), signup becomes an oracle for which
+    #: addresses have accounts. With a code, neither is true.
+    #:
+    #: Turn it on once mail is known to deliver. Nothing else needs changing:
+    #: both paths are built and tested.
+    signup_require_email_code: bool = False
+
     #: The per-minute AI-call rate a self-signed-up workspace's wallet starts
     #: on, at a zero balance.
     #:

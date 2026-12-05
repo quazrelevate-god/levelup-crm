@@ -7,12 +7,20 @@ why `app.bootstrap` keeps its guard. What changes here is narrower: a person
 who has never heard of this deployment can create a workspace of their own.
 It is off unless `SIGNUP_ENABLED` says otherwise.
 
-**Two steps, because the password is chosen before the address is proved.**
-The form takes a name, an address, a company and a password; nothing exists in
-`users` yet. A six-digit code goes to the address, and only entering it
-creates the account and the workspace. So the mailbox is still what proves the
-address — it just proves it with a code the person types rather than a link
-they click.
+**One step or two, decided by `SIGNUP_REQUIRE_EMAIL_CODE`.** The form is the
+same either way: a name, an address, a company and a password.
+
+- **Off (the default) — `create`.** The account and the workspace exist as
+  soon as the form is posted. Nothing is mailed and nobody waits, which is
+  what a deployment whose mail does not send actually needs. The address is
+  never proved, so anybody can register one they do not own, and because the
+  caller is signed in immediately an address already in use has to be refused
+  out loud — which makes signup an oracle for who is a customer. Both costs
+  are stated where they are paid, on `create`.
+- **On — `start` then `verify`.** Nothing exists in `users` until a six-digit
+  code mailed to the address comes back. The mailbox is what proves the
+  address — with a code the person types rather than a link they click — and
+  both of the costs above disappear.
 
 A pending signup is therefore **not** a user row. An unverified account in
 `users` would be a real account — invitable, listable, countable against a
@@ -20,7 +28,7 @@ seat limit — and anybody could reserve an address they do not own by typing
 it. `SignupVerification` holds that state instead, and an abandoned signup
 leaves nothing the rest of the product can see.
 
-**Signup never joins an existing workspace.** Every verification provisions a
+**Signup never joins an existing workspace.** Every signup provisions a
 new one and makes the caller its Root member. There is no code path here that
 takes a workspace name, or an id, or an invite code and puts somebody inside
 somebody else's tenant — that would be a tenancy breach wearing a form, and it
@@ -187,6 +195,69 @@ class SignupService:
 
         await self._session.commit()
         return StartedSignup(email=email, full_name=full_name, code=code, expires_at=expires_at)
+
+    async def create(
+        self,
+        *,
+        email: str,
+        full_name: str,
+        workspace_name: str,
+        password: str,
+    ) -> User:
+        """Create the account and the workspace from the form alone.
+
+        The path taken when `SIGNUP_REQUIRE_EMAIL_CODE` is off: no pending
+        row, no code, nothing mailed, nobody waiting. The password on the form
+        is the account's password from this moment.
+
+        **The address is not proved, and this is the one place in the product
+        that is true.** Everybody else arrives through an invitation somebody
+        with an account sent, or through a reset link delivered to the address
+        itself. Here the only evidence that the person owns what they typed is
+        that they typed it, so a deployment running this way has accounts whose
+        addresses may belong to somebody else entirely. That is what the flag
+        buys back.
+
+        **Refuses an address that already has an account, out loud.** The
+        two-step path can stay silent about it because the real owner is mailed
+        instead and the caller is simply never let in. Here there is no mail
+        and the form signs the caller in the moment this returns — so staying
+        silent would mean trying to sign in with a password that address never
+        had, and showing somebody their own address as a failed login. The cost
+        is that signup then answers "yes" to *is this address a customer*, for
+        anybody who asks one address at a time. It is the plainer half of the
+        same trade: with a code, neither this nor the unproved address holds.
+        """
+        email = email.casefold()
+
+        if await self._address_has_account(email):
+            raise api_error(
+                409,
+                "email_taken",
+                "That email address already has an account. Sign in instead, "
+                "or use 'Forgotten your password?' on the sign-in page.",
+            )
+
+        user = User(
+            email=email,
+            full_name=full_name,
+            password_hash=PasswordHasherService(self._settings).hash(password),
+        )
+        self._session.add(user)
+        await self._session.flush()
+
+        await WorkspaceProvisioner(self._session).provision(
+            name=workspace_name,
+            owner=user,
+            # Metered for the same reason as the verified path, and the reason
+            # has nothing to do with how the address was proved: AI calls run
+            # on the deployment's one shared Bolna key, and an unmetered
+            # workspace spends the operator's credits.
+            metered_rate=self._settings.signup_wallet_rate_per_minute,
+        )
+
+        await self._session.commit()
+        return user
 
     async def verify(self, *, email: str, code: str, now: dt.datetime | None = None) -> User:
         """Spend a code, create the account and provision the workspace.

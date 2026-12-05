@@ -17,23 +17,28 @@ import {
 } from '@/features/auth/signup'
 
 /**
- * Create your own workspace (docs/29). Two steps on one page.
+ * Create your own workspace (docs/29). One form, and sometimes a code.
  *
- * **Details first, code second.** The form takes the password; nothing exists
- * in `users` until the emailed code comes back, so a password typed here is
- * never a password attached to an account somebody else owns.
+ * **The browser does not know which signup this deployment does.** It posts
+ * the same form either way and reads `status` off the answer: `"created"`
+ * means the account exists already, so it signs in and leaves; `"accepted"`
+ * means a code is on its way and the second step appears. That keeps
+ * `SIGNUP_REQUIRE_EMAIL_CODE` a single setting on the API — nothing here has
+ * to be rebuilt to match it, and there is no way for the two to disagree.
  *
  * **The password is confirmed in the browser, not the API.** Typing it twice
  * guards against a typo on this keyboard, which only this side can see — by
  * the time two identical strings reach the server they say nothing, and a
  * second copy of a password is a second thing to log by accident.
  *
- * **Neither step says whether the address was new.** The API answers
- * identically whether it recorded a pending signup or did nothing because the
- * address is already in use, and this screen keeps that promise: the code
- * step is shown either way. Somebody who typed an address they do not own
- * simply never receives a code — and the person who does own it gets an email
- * saying somebody tried.
+ * **On the code path, neither step says whether the address was new.** The API
+ * answers identically whether it recorded a pending signup or did nothing
+ * because the address is already in use, and this screen keeps that promise:
+ * the code step is shown either way. Somebody who typed an address they do not
+ * own simply never receives a code — and the person who does own it gets an
+ * email saying somebody tried. Without a code the API answers 409 instead,
+ * because it is about to sign the caller in, and the form says plainly that
+ * the address already has an account.
  *
  * **Nothing here establishes a session.** Verification creates the account and
  * this page then calls the ordinary `login`, with the password already in
@@ -66,14 +71,21 @@ export function SignupPage() {
     return <Navigate to="/login" replace />
   }
 
+  /** Returns true when the account now exists and there is no code to enter. */
   async function startSignup(): Promise<boolean> {
-    await signup.mutateAsync({
+    const started = await signup.mutateAsync({
       email,
       full_name: fullName,
       workspace_name: workspaceName,
       password,
     })
-    return true
+    return started.status === 'created'
+  }
+
+  /** The one path that establishes a session, whichever step got us here. */
+  async function enterWorkspace() {
+    await login(email, password)
+    void navigate('/', { replace: true })
   }
 
   async function handleDetails(event: React.FormEvent) {
@@ -90,7 +102,13 @@ export function SignupPage() {
     }
 
     try {
-      await startSignup()
+      if (await startSignup()) {
+        // Created outright: no code, nothing to wait for. The password is
+        // already in hand, so sign in with it rather than leaving somebody
+        // on a success screen they then have to act on.
+        await enterWorkspace()
+        return
+      }
       setStep('code')
     } catch (cause) {
       setError(signupMessage(cause))
@@ -104,8 +122,7 @@ export function SignupPage() {
       await verify.mutateAsync({ email, code })
       // The account exists now. Sign in the ordinary way rather than having a
       // second path that mints a session.
-      await login(email, password)
-      void navigate('/', { replace: true })
+      await enterWorkspace()
     } catch (cause) {
       setError(verifyMessage(cause))
     }
@@ -296,8 +313,10 @@ export function SignupPage() {
                   </p>
                 ) : null}
 
+                {/* Neutral while it is in flight, because this side does not
+                    yet know whether the answer will be an account or a code. */}
                 <Button type="submit" size="lg" disabled={signup.isPending}>
-                  {signup.isPending ? 'Sending code…' : 'Continue'}
+                  {signup.isPending ? 'Working…' : 'Continue'}
                 </Button>
 
                 <Link to="/login" className="text-muted-foreground text-center text-xs underline">

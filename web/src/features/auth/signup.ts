@@ -37,13 +37,17 @@ export interface SignupVerifyInput {
 /**
  * Messages for what the first step can answer with.
  *
- * There is deliberately no "that address is already taken". The API answers
+ * `email_taken` exists only on a deployment that creates the account outright
+ * (`SIGNUP_REQUIRE_EMAIL_CODE` off). Where a code is required the API answers
  * identically whether it recorded a pending signup or did nothing because the
- * address already has an account, so saying otherwise here would reintroduce
- * the oracle the API refuses to be. The person who owns such an address is
- * told by email instead — the one who typed it learns nothing.
+ * address already has an account, and it never sends this code — so this entry
+ * reintroduces no oracle on its own. The oracle is the API's choice to answer
+ * 409 at all, which it makes because it is about to sign the caller in; all
+ * this does is say so in words a person can act on instead of showing them
+ * "something went wrong".
  */
 const START_MESSAGES: Record<string, string> = {
+  email_taken: 'That email already has an account. Sign in instead.',
   rate_limited: 'Too many signups from this connection. Try again later.',
   network_error: 'Could not reach the server. Check your connection and try again.',
   not_found: 'Signing up is not enabled on this deployment. Ask for an invitation instead.',
@@ -74,10 +78,22 @@ export function verifyMessage(cause: unknown): string {
  * with signup off must not be mistaken for an expired token and send the
  * client into a refresh it has no refresh token for.
  */
+/**
+ * `status` is the only way the browser learns which signup this deployment
+ * does: `"created"` means the account exists and can be signed into now,
+ * `"accepted"` means a code is on its way. Read from the response rather than
+ * from a build-time flag, so the API's configuration is the single source of
+ * it and a rebuild is never needed to keep the two in step.
+ */
+export interface SignupStarted {
+  status: string
+  message: string
+}
+
 export function useSignup() {
   return useMutation({
     mutationFn: (input: SignupInput) =>
-      api.post<{ status: string; message: string }>('/auth/signup', input, { anonymous: true }),
+      api.post<SignupStarted>('/auth/signup', input, { anonymous: true }),
   })
 }
 

@@ -38,10 +38,12 @@ class SignupRequest(BaseModel):
     instead of having it quietly ignored. A field silently dropped today is a
     field somebody wires up tomorrow.
 
-    The password is taken here and the address is proved afterwards, by a code
-    mailed to it. Nothing is created in `users` until that code comes back, so
-    a password arriving before any proof of the address is not a password
-    attached to an account somebody else owns.
+    The password is taken here, and what happens next depends on
+    `SIGNUP_REQUIRE_EMAIL_CODE`: either the account is created outright, or
+    nothing is created in `users` until a code mailed to the address comes
+    back. The body is the same either way, so a client needs no knowledge of
+    the deployment's configuration to post it — it reads `status` on the
+    answer to learn which happened.
 
     **There is no `confirm_password`.** Typing it twice is a guard against a
     typo on the person's own keyboard, which the form can see and the server
@@ -81,12 +83,22 @@ class SignupVerifyRequest(BaseModel):
 
 
 class SignupResponse(BaseModel):
-    """Deliberately uninformative.
+    """What happened, in the one word a client needs to act on.
 
-    Identical whether a code was sent, a previous one replaced, or nothing
-    done because the address already has an account. Anything else makes
-    signup an oracle for "is this person a customer", which
-    `password-reset/request` refuses to be for the same reason.
+    `status` is `"accepted"` when a code is on its way and the caller must
+    enter it, and `"created"` when the account already exists and the caller
+    can sign in. Which one a deployment gives is fixed by
+    `SIGNUP_REQUIRE_EMAIL_CODE`; reading it from the response rather than from
+    a build-time flag is what lets one frontend serve both.
+
+    On the code path the body is **deliberately uninformative**: identical
+    whether a code was sent, a previous one replaced, or nothing done because
+    the address already has an account. Anything else makes signup an oracle
+    for "is this person a customer", which `password-reset/request` refuses to
+    be for the same reason. The one-step path cannot keep that promise — it
+    answers 409 for an address in use, because it signs the caller in
+    immediately — and that is named as a cost of turning the code off rather
+    than smuggled in here.
     """
 
     model_config = ConfigDict(frozen=True)

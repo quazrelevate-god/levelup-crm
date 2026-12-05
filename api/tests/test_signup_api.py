@@ -73,8 +73,28 @@ def mailbox(wired_app: FastAPI) -> RecordingEmailSender:
 
 @pytest.fixture
 def signup_on(wired_app: FastAPI) -> FastAPI:
-    """Turn the deployment flag on for this test only."""
+    """Self-serve on, **with the emailed code required**.
+
+    Both flags, because the code is not the default: a fixture that set only
+    `signup_enabled` would quietly point every test below at the one-step path
+    and assert two-step properties against it.
+    """
+    wired_app.state.settings = wired_app.state.settings.model_copy(
+        update={"signup_enabled": True, "signup_require_email_code": True}
+    )
+    return wired_app
+
+
+@pytest.fixture
+def signup_instant(wired_app: FastAPI) -> FastAPI:
+    """Self-serve on, the way a deployment gets it by default: no code.
+
+    `signup_require_email_code` is left at its default rather than written
+    here, so if that default ever flips this fixture stops being the one-step
+    path and the tests using it say so.
+    """
     wired_app.state.settings = wired_app.state.settings.model_copy(update={"signup_enabled": True})
+    assert wired_app.state.settings.signup_require_email_code is False
     return wired_app
 
 
@@ -107,6 +127,164 @@ def _code_from(mailbox: RecordingEmailSender) -> str:
     digits = [word for word in sent[0].body.split() if word.isdigit() and len(word) == 6]
     assert len(digits) == 1, sent[0].body
     return digits[0]
+
+
+# --- without the emailed code (the default) ----------------------------------
+#
+# What `SIGNUP_REQUIRE_EMAIL_CODE` off actually does. It is the weaker shape
+# and it is the default, because a deployment whose mail does not send — no
+# Resend key, SMTP ports blocked — would otherwise have a signup that strands
+# every caller on a code that never arrives. What it gives up is asserted here
+# as plainly as what it keeps: the address is never proved, and an address in
+# use is answered out loud.
+
+
+async def test_the_form_alone_creates_the_account_and_the_workspace(
+    api: AsyncClient, db_session: AsyncSession, signup_instant: FastAPI
+) -> None:
+    """201 and `created`, so the client knows to sign in rather than wait."""
+    response = await api.post("/api/v1/auth/signup", json=_BODY)
+    assert response.status_code == 201, response.text
+    assert response.json()["status"] == "created"
+
+    user = await _user(db_session, _BODY["email"])
+    assert user is not None
+    assert user.full_name == "A Founder"
+
+    workspace = await _workspace_named(db_session, "NewCo")
+    assert workspace is not None
+
+    rows = await db_session.execute(select(Membership).where(Membership.user_id == user.id))
+    membership = rows.scalar_one()
+    assert membership.workspace_id == workspace.id
+    template = await db_session.get(PermissionTemplate, membership.template_id)
+    assert template is not None
+    assert template.name == ROOT_TEMPLATE_NAME
+
+
+async def test_the_password_works_immediately_and_nothing_is_mailed(
+    api: AsyncClient, signup_instant: FastAPI, mailbox: RecordingEmailSender
+) -> None:
+    """The whole reason for this mode: nobody waits on a mail server.
+
+    So the mailbox staying empty is a property, not an incidental — a code
+    sent here would be a code nothing can spend.
+    """
+    await api.post("/api/v1/auth/signup", json=_BODY)
+
+    response = await api.post(
+        "/api/v1/auth/login",
+        json={"email": _BODY["email"], "password": _PASSWORD},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["user"]["email"] == _BODY["email"]
+    assert mailbox.sent == []
+
+
+async def test_no_pending_row_is_written_when_no_code_is_required(
+    api: AsyncClient, db_session: AsyncSession, signup_instant: FastAPI
+) -> None:
+    """`signup_verifications` is the two-step path's table and nothing else's.
+
+    A row here would be an expiring secret for an account that already exists,
+    and the sweep nobody has written yet would be sweeping live signups.
+    """
+    await api.post("/api/v1/auth/signup", json=_BODY)
+    assert await _pending(db_session, _BODY["email"]) is None
+
+
+async def test_a_workspace_created_without_a_code_is_still_metered(
+    api: AsyncClient, db_session: AsyncSession, signup_instant: FastAPI
+) -> None:
+    """The funding boundary does not depend on how the address was proved.
+
+    AI calls run on the deployment's one shared Bolna key either way, so the
+    path that creates a workspace with *less* proof of who owns it is the last
+    one that should hand out unmetered calls.
+    """
+    await api.post("/api/v1/auth/signup", json=_BODY)
+
+    workspace = await _workspace_named(db_session, "NewCo")
+    assert workspace is not None
+    rows = await db_session.execute(select(Wallet).where(Wallet.workspace_id == workspace.id))
+    wallet = rows.scalar_one()
+    assert wallet.balance == Decimal("0.00")
+    assert wallet.rate_per_minute > Decimal("0")
+
+
+async def test_an_address_in_use_is_refused_rather_than_answered_identically(
+    api: AsyncClient,
+    db_session: AsyncSession,
+    signup_instant: FastAPI,
+    hasher: PasswordHasherService,
+) -> None:
+    """409 `email_taken` — the oracle this mode accepts, named as such.
+
+    The two-step path can stay silent because the caller is simply never let
+    in. Here the form signs them in the moment this returns, so silence would
+    mean attempting a login with a password that address never had: the person
+    sees their own address fail to sign in, and learns the same thing anyway.
+    """
+    db_session.add(
+        User(
+            email=_BODY["email"],
+            full_name="Already Here",
+            password_hash=hasher.hash("their-own-real-password"),
+        )
+    )
+    await db_session.commit()
+
+    response = await api.post("/api/v1/auth/signup", json=_BODY)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "email_taken"
+
+    # One account, one workspace: nothing was created alongside the incumbent.
+    rows = await db_session.execute(
+        select(func.count()).select_from(User).where(User.email == _BODY["email"])
+    )
+    assert rows.scalar_one() == 1
+    assert await _workspace_named(db_session, "NewCo") is None
+
+
+async def test_an_existing_password_is_not_replaced_without_a_code_either(
+    api: AsyncClient,
+    db_session: AsyncSession,
+    signup_instant: FastAPI,
+    hasher: PasswordHasherService,
+) -> None:
+    """The refusal must not be a password reset in disguise.
+
+    Typing somebody's address into a signup form is the cheapest thing an
+    attacker can do; if it overwrote their password it would be account
+    takeover through the front door. Asserted on this path as well as the
+    coded one, because here the refusal is the only thing standing between a
+    stranger's form post and somebody else's account.
+    """
+    original = hasher.hash("their-own-real-password")
+    db_session.add(User(email=_BODY["email"], full_name="Already Here", password_hash=original))
+    await db_session.commit()
+
+    await api.post("/api/v1/auth/signup", json=_BODY)
+
+    user = await _user(db_session, _BODY["email"])
+    assert user is not None
+    assert user.password_hash == original
+
+
+async def test_the_second_step_does_not_exist_when_no_code_is_required(
+    api: AsyncClient, signup_instant: FastAPI
+) -> None:
+    """404, even with self-serve on.
+
+    Nothing issues codes in this mode, so every call could only ever answer
+    `invalid_code`. Saying the step does not exist is both true and quieter
+    than inviting guesses at codes that were never minted.
+    """
+    response = await api.post(
+        "/api/v1/auth/signup/verify",
+        json={"email": _BODY["email"], "code": "123456"},
+    )
+    assert response.status_code == 404, response.text
 
 
 # --- the flag ----------------------------------------------------------------

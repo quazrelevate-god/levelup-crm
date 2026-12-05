@@ -126,6 +126,13 @@ somebody invited it. A deployment that sets `SIGNUP_ENABLED=true` also accepts
 self-serve signups, each of which creates a workspace of its own — see
 `docs/29-self-serve-signup.md`. Everything below assumes the default.
 
+On such a deployment, note that `SIGNUP_REQUIRE_EMAIL_CODE` is **off** unless
+set: the signup form creates the account outright, so an address was never
+proved and "I signed up and cannot get in" is far more likely to be a password
+somebody mistyped than a mail that went astray. If mail is not configured
+either (no `RESEND_API_KEY`), such a person has **no self-service recovery at
+all** — resetting their password means an operator doing it for them.
+
 ### The very first account
 
 A fresh deployment has none, and invite-only is a closed loop until something

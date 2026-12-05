@@ -13,7 +13,7 @@ import logging
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.deps import (
@@ -95,6 +95,7 @@ def _client_ip(request: Request) -> str:
 async def signup(
     payload: SignupRequest,
     request: Request,
+    response: Response,
     limiter: Annotated[AuthRateLimiter, Depends(get_auth_rate_limiter)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> SignupResponse:
@@ -111,7 +112,23 @@ async def signup(
     there is no workspace yet whose flags could be read. That is the whole
     reason `require_feature` cannot be used here.
 
-    Answers 202 and the same body in every case. See `SignupResponse`.
+    **Two shapes, chosen by `SIGNUP_REQUIRE_EMAIL_CODE`.** The request body is
+    identical; what differs is what exists afterwards, and the caller can tell
+    from `status` rather than from configuration it cannot see:
+
+    - code required: **202**, `status: "accepted"` — a pending row, a code in
+      the post, nothing in `users`. The body is the same whether the address
+      was new, already had a pending signup, or already has an account.
+    - code not required (the default): **201**, `status: "created"` — the
+      account and the workspace exist, and the client can sign straight in
+      with the password it has just taken. An address already in use is
+      refused with 409 here, because the alternative is signing somebody in
+      with a password their address never had. See `SignupService.create` for
+      what that costs.
+
+    The status code is set on the response rather than declared on the route:
+    one path creates and the other accepts, and answering 202 for a workspace
+    that already exists would be a lie to every client that reads it.
     """
     settings = request.app.state.settings
     if not settings.signup_enabled:
@@ -130,10 +147,28 @@ async def signup(
             headers={"Retry-After": str(exc.retry_after_seconds)},
         ) from exc
 
-    started = await SignupService(session, settings).start(
-        email=str(payload.email),
-        full_name=payload.full_name.strip(),
-        workspace_name=payload.workspace_name.strip(),
+    service = SignupService(session, settings)
+    email = str(payload.email)
+    full_name = payload.full_name.strip()
+    workspace_name = payload.workspace_name.strip()
+
+    if not settings.signup_require_email_code:
+        await service.create(
+            email=email,
+            full_name=full_name,
+            workspace_name=workspace_name,
+            password=payload.password,
+        )
+        response.status_code = status.HTTP_201_CREATED
+        return SignupResponse(
+            status="created",
+            message="Your workspace is ready.",
+        )
+
+    started = await service.start(
+        email=email,
+        full_name=full_name,
+        workspace_name=workspace_name,
         password=payload.password,
     )
 
@@ -165,6 +200,14 @@ async def verify_signup(
     self-serve off between the two steps should not finish a signup that is
     already in flight.
 
+    **Also 404 when `SIGNUP_REQUIRE_EMAIL_CODE` is off**, because then there
+    are no codes: `/auth/signup` creates the account outright and writes no
+    pending row, so every call here could only ever answer `invalid_code`. A
+    404 says the step does not exist on this deployment, which is true, rather
+    than inviting guesses at codes nothing issues. A deployment that turns the
+    flag off with signups in flight strands those pending rows — they expire
+    inert, and their owners sign up again in one step.
+
     **Returns no session.** It would be convenient to hand back tokens here,
     and it would mean a second place that establishes a session, with its own
     copy of workspace selection and token persistence. The client already has
@@ -172,7 +215,7 @@ async def verify_signup(
     like everybody else, and there stays exactly one way into the product.
     """
     settings = request.app.state.settings
-    if not settings.signup_enabled:
+    if not settings.signup_enabled or not settings.signup_require_email_code:
         raise not_found()
 
     email = str(payload.email)
@@ -424,8 +467,7 @@ async def send_signup_code(request: Request, *, started: StartedSignup) -> None:
             "has an account. No new account was created and nothing has changed.",
             "",
             f"If that was you, sign in instead: {sign_in}",
-            "If you have forgotten your password, use the 'Forgotten your "
-            "password?' link there.",
+            "If you have forgotten your password, use the 'Forgotten your password?' link there.",
             "",
             "If it was not you, you can ignore this — whoever typed it cannot "
             "see your account or get into it.",
@@ -449,9 +491,7 @@ async def send_signup_code(request: Request, *, started: StartedSignup) -> None:
         ]
 
     try:
-        await sender.send(
-            Outgoing(to=(started.email,), subject=subject, body="\n".join(lines))
-        )
+        await sender.send(Outgoing(to=(started.email,), subject=subject, body="\n".join(lines)))
     except Exception:
         logger.exception("signup_code_email.failed")
 

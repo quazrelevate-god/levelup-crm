@@ -1,15 +1,16 @@
 # 29 — Self-serve signup
 
-`POST /api/v1/auth/signup` then `POST /api/v1/auth/signup/verify`.
+`POST /api/v1/auth/signup`, and — only where a code is required —
+`POST /api/v1/auth/signup/verify`.
 **Off unless `SIGNUP_ENABLED=true`.**
 
 This reverses a decision the product made deliberately, so §1 is the decision
 rather than the design.
 
-**Two steps.** The form takes a name, an address, a company name and a
-password; a six-digit code goes to the address; entering the code creates the
-account and the workspace. The mailbox is still what proves the address — it
-proves it with a code the person types rather than a link they click.
+**One form, and sometimes a code.** The form takes a name, an address, a
+company name and a password. `SIGNUP_REQUIRE_EMAIL_CODE` decides what happens
+next, and §1a is that choice — it is the one setting here with a security cost
+on both sides.
 
 ---
 
@@ -34,8 +35,56 @@ workspace's own settings.
 |---|---|---|
 | First account | `app.bootstrap` | `app.bootstrap` — unchanged |
 | Later accounts | invited by a member | invited, **or** self-signed-up |
-| `POST /auth/signup` | 404 | 202 |
+| `POST /auth/signup` | 404 | 201, or 202 with a code |
+| `POST /auth/signup/verify` | 404 | 201 with a code, else 404 |
+
+---
+
+## 1a. With a code, or without one
+
+`SIGNUP_REQUIRE_EMAIL_CODE`. **Off by default**, which is the weaker of the
+two, so the reasoning is here rather than in a comment.
+
+| | Off (default) | On |
+|---|---|---|
+| Steps | one | two |
+| `POST /auth/signup` | **201**, `status: "created"` | **202**, `status: "accepted"` |
 | `POST /auth/signup/verify` | 404 | 201 |
+| Exists after the form | user, workspace, wallet | a `signup_verifications` row |
+| Anything mailed | no | the code |
+| Address proved | **never** | by reading the code |
+| Address already in use | **409 `email_taken`** | identical 202, owner mailed |
+
+**Why off is the default.** A code is useless if the mail does not arrive, and
+§9 is the story of discovering that it does not: on Railway, SMTP ports are
+blocked outright. A deployment with no `RESEND_API_KEY` and a required code has
+a signup that strands every single caller on a code that will never come —
+worse than no signup at all, because it looks like it works. Off, signup works
+with no mail configured anywhere.
+
+**What that costs, exactly twice.**
+
+1. **The address is never proved.** Anybody can register one they do not own.
+   This is the only place in the product where that is true: every other
+   account arrives through an invitation a member sent, or a reset link
+   delivered to the address itself.
+2. **Signup becomes a membership oracle.** The response *has* to say that an
+   address is taken, because the form signs the caller in the moment it
+   returns — staying silent would mean attempting a login with a password that
+   address never had, showing somebody their own address failing to sign in and
+   teaching them the same fact more confusingly. So §6's promise holds only on
+   the coded path, and §5 only describes it.
+
+There is a third consequence that is not a trade so much as a gap: **a
+self-signed-up person who forgets their password has no recovery path** unless
+mail works, because "Forgotten your password?" is also an email. Running
+without a code does not cause that, but it does mean a deployment can collect
+real accounts while still having no way to let any of them back in.
+
+**Turn it on once mail is known to deliver.** Nothing else changes: both paths
+are built, both are tested, and the frontend reads which one it got from
+`status` on the response rather than from a build-time flag — so there is no
+second setting to keep in step and no rebuild involved.
 
 ---
 
@@ -90,6 +139,9 @@ refusing calls that work today.
 ---
 
 ## 4. The password is chosen on the form, before the address is proved
+
+**This section describes the coded path.** Without a code there is no gap to
+reason about: the form creates the account, and §1a says what that gives up.
 
 So between the two steps there is a person who has typed a password and has
 not yet shown they can read mail at the address they typed. That state is a
@@ -152,6 +204,8 @@ junk, would burn a real person's five tries.
 
 ## 5. An address that already has an account
 
+**With a code.** Without one it is a 409 that says so; §1a is why.
+
 No pending row, no code, and the account is not touched — in particular its
 password is not replaced. The response is identical to a successful start
 (§6), so the form reveals nothing.
@@ -182,7 +236,11 @@ their code five times gets back in.
 
 ## 6. What the response gives away
 
-Nothing. 202 and an identical body whether signup recorded a pending row,
+**With a code, nothing.** Without one, that an address has an account — see
+§1a, where that is accounted for as a cost rather than described here as a
+property.
+
+202 and an identical body whether signup recorded a pending row,
 replaced an earlier one, or did nothing because the address already has an
 account.
 
@@ -196,7 +254,10 @@ too — the code step is shown in all three cases, and there is deliberately no
 
 ## 7. Rate limiting
 
-Both steps, with different budgets, because they are attacked differently.
+Both steps, with different budgets, because they are attacked differently. The
+first step's budget is the only one that applies when no code is required, and
+it is the one that matters there: without a code, every post that gets past it
+provisions a whole workspace.
 
 **`signup:ip:<ip>`** — default 5 per hour, **by IP only**. The address cannot
 be a budget on this step: every signup presents a *different* one, so an email
@@ -235,10 +296,12 @@ the boundary; the frontend's is decoration.**
 
 ---
 
-## 9. Getting the code delivered
+## 9. Getting mail delivered
 
-Signup is useless if the mail does not arrive, and on a managed platform
-**SMTP does not arrive**. Railway blocks outbound SMTP ports — `smtplib` fails
+A coded signup is useless if the mail does not arrive, and on a managed
+platform **SMTP does not arrive**. This is why the code is off by default
+(§1a), and it is still live for password resets, invitations and scheduled
+reports, which have no uncoded fallback. Railway blocks outbound SMTP ports — `smtplib` fails
 with `OSError: [Errno 101] Network is unreachable` while opening the socket to
 `smtp.gmail.com:587`, before any password is offered. That error reads exactly
 like a wrong password, and on this project it was diagnosed as one twice: once
@@ -265,6 +328,10 @@ produces, because that is the part that was repeatedly guessed at.
   per-workspace, admin-configured policy. Do not add it to this endpoint.
 - **No captcha.** The IP budget is the only abuse control. A deployment facing
   real signup spam needs more.
+- **No recovery without mail.** A deployment running with the code off and no
+  `RESEND_API_KEY` can create accounts it cannot let back in: "Forgotten your
+  password?" is an email too. An operator can set a password through the
+  console; a self-signed-up founder on their own cannot.
 - **Nothing sweeps expired `signup_verifications` rows.** They are inert — an
   expired code cannot be used — but they accumulate, and the table has an
   index on `expires_at` precisely so a sweep is cheap when somebody writes it.
