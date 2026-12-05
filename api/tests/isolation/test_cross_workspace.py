@@ -534,8 +534,6 @@ VOICE_COLLECTION_ROUTES: list[str] = [
     "/voice/scheduled-calls",
     "/voice/extraction-mappings",
     "/voice/number-requests",
-    # docs/26: which field records consent, and the hours calls may run.
-    "/voice/call-eligibility",
 ]
 
 #: `POST /voice/calls` takes its lead by reference (an id or a phone number) in
@@ -572,6 +570,10 @@ VOICE_CATALOGUE_ROUTES: list[tuple[str, str]] = [
     ("GET", "/settings/voice-auto-callback"),
     # docs/23: how far another workspace's bulk AI call has got.
     ("GET", "/voice/scheduled-calls/bulk"),
+    # docs/26: which field records consent, and the hours calls may run. A
+    # singleton setting, not a page of rows — so it belongs here rather than
+    # with the collections, whose probe asserts the `items` envelope.
+    ("GET", "/voice/call-eligibility"),
 ]
 
 #: A lookup by natural key rather than id: B's phone number, asked of A.

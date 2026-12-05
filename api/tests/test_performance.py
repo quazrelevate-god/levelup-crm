@@ -366,7 +366,10 @@ def test_the_seeder_is_not_imported_by_the_application() -> None:
     for path in app_root.rglob("*.py"):
         if "seed" in path.parts:
             continue
-        if "app.seed" in path.read_text():
+        # Explicit encoding: Windows defaults to cp1252, which cannot decode
+        # the curly quotes some service modules carry, and the failure then
+        # looks like a guard violation rather than what it is.
+        if "app.seed" in path.read_text(encoding="utf-8"):
             offenders.append(str(path.relative_to(app_root)))
 
     assert not offenders, f"the demo seed is imported by application code: {offenders}"
