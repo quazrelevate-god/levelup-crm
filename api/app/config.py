@@ -209,6 +209,21 @@ class Settings(BaseSettings):
     #: verifies `tally-signature` over the raw request body.
     tally_signing_secret: str | None = None
 
+    # --- AI-call wallet (docs/14) ------------------------------------------
+    #: Whether a low balance actually stops an AI call. **On**, which is the
+    #: product's position: calls cost the operator real money on a single
+    #: shared Bolna key, and a workspace that cannot pay should not dial.
+    #:
+    #: Off, `ensure_can_call` never refuses. Everything else about metering is
+    #: untouched — the rate stands, calls are still charged, the ledger and
+    #: the usage totals still move — so the balance simply runs negative and
+    #: turning this back on needs no reconciliation, only a top-up.
+    #:
+    #: It exists because the gate can be unopenable: only a platform operator
+    #: may credit a wallet, and a deployment still being tested may have no
+    #: operator to hand. **Put it back on before real customers call.**
+    wallet_enforce_balance: bool = True
+
     # --- Self-serve signup (docs/29) ---------------------------------------
     #: Whether `POST /auth/signup` exists at all. **Off by default, and that
     #: is a product decision rather than caution.** This deployment's model is

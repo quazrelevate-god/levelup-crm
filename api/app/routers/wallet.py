@@ -51,7 +51,10 @@ async def get_wallet(
         currency=wallet.currency,
         balance=wallet.balance,
         rate_per_minute=wallet.rate_per_minute,
-        can_call=minimum <= 0 or wallet.balance >= minimum,
+        # The screen must agree with the gate. When the deployment has switched
+        # enforcement off, a zero balance is not a reason to say "AI calls are
+        # paused" — they are not.
+        can_call=not service.enforces or minimum <= 0 or wallet.balance >= minimum,
         minimum_to_call=minimum,
         today=_usage(await service.usage(today)),
         this_month=_usage(await service.usage(month)),

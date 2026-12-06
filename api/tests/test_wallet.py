@@ -243,6 +243,67 @@ async def test_a_wallet_that_cannot_cover_a_minute_refuses_to_dial(
 
 
 @pytest.mark.integration
+async def test_the_gate_can_be_switched_off_for_the_whole_deployment(
+    api: AsyncClient,
+    db_session: AsyncSession,
+    ws: WorkspaceFixture,
+    bolna: RecordingBolnaClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`WALLET_ENFORCE_BALANCE=false` lets an empty wallet dial.
+
+    The gate is the one part of metering a deployment can be stuck behind:
+    crediting a wallet is a platform operator's act, so a deployment with no
+    operator to hand has a refusal nobody present can lift, and no way back out.
+    """
+    await _meter(db_session, ws, balance="0")
+    monkeypatch.setattr(
+        "app.services.wallet.get_settings",
+        lambda: Settings(wallet_enforce_balance=False),  # type: ignore[call-arg]
+    )
+    await login(api, ws.owner)
+    lead_id = await _lead(api, ws)
+
+    response = await _dial(api, ws, lead_id)
+
+    assert response.status_code < 300, response.text
+    assert len(bolna.calls) == 1
+    rows = await db_session.execute(select(func.count()).select_from(VoiceCallExecution))
+    assert rows.scalar() == 1
+
+
+@pytest.mark.integration
+async def test_the_screen_stops_saying_calls_are_paused_when_the_gate_is_off(
+    api: AsyncClient,
+    db_session: AsyncSession,
+    ws: WorkspaceFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`can_call` is what the badge reads, so it has to agree with the gate.
+
+    A screen that says "AI calls are paused until the wallet is recharged"
+    while calls go through is worse than no screen: somebody recharges a
+    wallet that did not need it.
+    """
+    await _meter(db_session, ws, balance="0")
+    await login(api, ws.owner)
+
+    paused = await api.get(ws.path("/wallet"), headers=ws.owner.auth)
+    assert paused.json()["can_call"] is False
+
+    monkeypatch.setattr(
+        "app.services.wallet.get_settings",
+        lambda: Settings(wallet_enforce_balance=False),  # type: ignore[call-arg]
+    )
+    free = await api.get(ws.path("/wallet"), headers=ws.owner.auth)
+    assert free.json()["can_call"] is True
+    # The rate and the balance are untouched: this switches the refusal off,
+    # not the metering.
+    assert free.json()["rate_per_minute"] == str(RATE)
+    assert Decimal(free.json()["balance"]) == Decimal("0")
+
+
+@pytest.mark.integration
 async def test_exactly_one_minutes_credit_is_enough_to_dial(
     api: AsyncClient, db_session: AsyncSession, ws: WorkspaceFixture, bolna: RecordingBolnaClient
 ) -> None:

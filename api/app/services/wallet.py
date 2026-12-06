@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 
+from app.config import get_settings
 from app.errors import api_error
 from app.models.billing import Wallet, WalletTransaction
 from app.models.enums import VoiceCallStatus, WalletTransactionKind
@@ -84,9 +85,31 @@ class WalletUsage:
 class WalletService:
     """Built per request (or per command), like every service in this codebase."""
 
-    def __init__(self, session: ScopedSession, *, workspace: Workspace) -> None:
+    def __init__(
+        self,
+        session: ScopedSession,
+        *,
+        workspace: Workspace,
+        enforce_balance: bool | None = None,
+    ) -> None:
         self._session = session
         self._workspace = workspace
+        # None means "ask the deployment". Passed explicitly by tests, which
+        # must not depend on an lru_cached global, and by anything that wants
+        # to reason about both answers in one process.
+        self._enforce_balance = enforce_balance
+
+    @property
+    def enforces(self) -> bool:
+        """Whether a low balance actually stops a call.
+
+        Off (`WALLET_ENFORCE_BALANCE=false`) the ledger still records every
+        charge and the balance still goes down — and through zero. What stops
+        happening is the refusal. See `ensure_can_call`.
+        """
+        if self._enforce_balance is None:
+            return bool(get_settings().wallet_enforce_balance)
+        return self._enforce_balance
 
     # --- reading ------------------------------------------------------------
 
@@ -161,10 +184,19 @@ class WalletService:
 
         402 Payment Required, with the balance and what is needed, so the
         screen can say exactly how short the client is. Unmetered workspaces
-        (no wallet) are never refused.
+        (no wallet) are never refused, and neither is anybody while
+        `WALLET_ENFORCE_BALANCE` is false — a deployment still being tested
+        has nobody to take a payment from, and a gate nobody can open is just
+        a wall.
         """
         wallet = await self.get()
         if wallet is None:
+            return
+        if not self.enforces:
+            # The deployment has switched the gate off. Deliberately checked
+            # *after* the wallet lookup and before the price: everything else
+            # about metering — the rate, the ledger, the usage totals — keeps
+            # working, so turning the gate back on needs no reconciliation.
             return
         needed = price_of(1, wallet.rate_per_minute)
         # A zero-rate wallet is a free plan: nothing to run out of.

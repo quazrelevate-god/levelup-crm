@@ -66,6 +66,23 @@ the balance before and after and asks for confirmation; `--yes` skips it for
 scripts. On a hosted deployment, run the same commands in the API service's
 shell.
 
+### Switching the gate off
+
+`WALLET_ENFORCE_BALANCE=false` makes `ensure_can_call` refuse nobody. It is
+there because the gate can be unopenable: crediting a wallet is a platform
+operator's act, so a deployment still being tested can hold a refusal that
+nobody present can lift.
+
+Everything else about metering keeps working — the rate stands, connected
+minutes are still charged, the ledger and the usage totals still move — so the
+balance runs negative and turning the gate back on needs a top-up, not a
+reconciliation. `GET /wallet` reports `can_call: true` while it is off, so the
+screen does not claim calls are paused when they are not.
+
+It is a deployment setting, not a per-workspace one, and it must be set on
+**every** service that dials: the API and the worker both do. **Put it back on
+before real customers call.**
+
 ## 4. API
 
 Read-only, gated on `billings.view_billing`:
