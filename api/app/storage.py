@@ -21,13 +21,20 @@ if TYPE_CHECKING:  # boto3-stubs is a dev dependency, absent at runtime
 def create_s3_client(settings: Settings) -> S3Client:
     """Build the shared S3 client.
 
-    Path-style addressing is required: MinIO does not serve virtual-host style
-    buckets on a bare endpoint.
+    **Addressing style is per-deployment, not a constant.** It used to be
+    hardcoded to `path`, because MinIO does not serve virtual-host style
+    buckets on a bare endpoint — true, and still the right default for the
+    local docker-compose stack. It is wrong for a managed provider: Railway's
+    buckets report `urlStyle: virtual-host`, and a provider that expects the
+    bucket in the hostname is not obliged to accept it in the path.
+
+    So `s3_addressing_style` carries it, defaulting to `path` so nothing about
+    a local or MinIO-backed deployment changes.
     """
     timeout = int(settings.health_check_timeout_seconds)
     config = BotoConfig(
         signature_version="s3v4",
-        s3={"addressing_style": "path"},
+        s3={"addressing_style": settings.s3_addressing_style},
         connect_timeout=timeout,
         read_timeout=timeout,
         retries={"max_attempts": 2, "mode": "standard"},

@@ -56,6 +56,12 @@ class Settings(BaseSettings):
     s3_secret_access_key: str
     s3_bucket: str
     s3_region: str = "us-east-1"
+    #: `path` or `virtual`. MinIO needs `path` — it does not serve virtual-host
+    #: style buckets on a bare endpoint — so that stays the default and the
+    #: local stack is unaffected. A managed provider may require the other:
+    #: Railway's buckets report `urlStyle: virtual-host`, and production sets
+    #: this to `virtual`. Hardcoding it cost an outage once; it is config now.
+    s3_addressing_style: Literal["path", "virtual"] = "path"
 
     # --- Auth --------------------------------------------------------------
     # No default: a deployment without an explicitly configured signing key
