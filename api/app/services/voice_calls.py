@@ -195,6 +195,12 @@ class TriggerOutcome:
     context: VoiceContext
     user_data: dict[str, Any]
     error: str | None = None
+    #: The HTTP status Bolna answered with, or None when it could not be
+    #: reached at all. Carried because `error` alone cannot tell a refusal of
+    #: *this number* from a problem with the whole account, and the queue
+    #: runner has to know: the first means try the next lead, the second means
+    #: stop and come back later.
+    status_code: int | None = None
 
 
 @dataclasses.dataclass(slots=True)
@@ -587,6 +593,7 @@ class VoiceCallService:
             context=context,
             user_data=user_data,
             error=result.error,
+            status_code=result.status_code,
         )
 
     async def _after_call(

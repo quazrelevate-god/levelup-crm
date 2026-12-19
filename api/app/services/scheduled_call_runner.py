@@ -28,7 +28,7 @@ import datetime as dt
 import logging
 import uuid
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 from fastapi import HTTPException
@@ -50,7 +50,13 @@ from app.services.voice_hours import parse_calling_hours
 from app.services.workflows import WorkflowEngine
 from app.tenancy.session import ScopedSession
 
-__all__ = ["MAX_ATTEMPTS", "calls_in_progress", "place_due_calls", "resume_waiting_runs"]
+__all__ = [
+    "MAX_ATTEMPTS",
+    "Placement",
+    "calls_in_progress",
+    "place_due_calls",
+    "resume_waiting_runs",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +64,46 @@ MAX_ATTEMPTS = 5
 #: A call this young and not finished is still going (or about to).
 _IN_PROGRESS = dt.timedelta(minutes=20)
 _RETRY_AFTER = dt.timedelta(minutes=30)
+#: A number Bolna refused is tried again soon, not in half an hour. The long
+#: wait is for an account-level problem — an empty wallet, Bolna down — which
+#: will still be true in a minute. A refusal of one number usually will not.
+_RETRY_NUMBER_AFTER = dt.timedelta(minutes=2)
+
+
+class Placement(NamedTuple):
+    """What `_place_one` did, and whether the rest of the queue may continue.
+
+    `fatal` is the whole point. A refusal that is about the *company* — outside
+    calling hours, an empty wallet, Bolna unreachable — will refuse the next
+    lead for the same reason, so the pass stops. A refusal that is about *this
+    number* says nothing about the next one, so the queue carries on.
+
+    Collapsing the two was a real defect: a batch of thirty calls with ten
+    running at once would stop dead the moment Bolna refused a single number,
+    because `place_due_calls` broke out of the loop on anything that was not
+    PLACED or SKIPPED. The twenty-nine good numbers behind it waited for the
+    next minute's pass — and if the refusal repeated, the queue crawled at one
+    attempt a minute instead of running ten at a time.
+    """
+
+    status: str
+    fatal: bool
+
+
+def _refusal_is_about_this_number(status_code: int | None) -> bool:
+    """Whether Bolna refused this request rather than the account.
+
+    A 4xx is Bolna rejecting what was sent — an unreachable or malformed
+    number, a recipient it will not dial. The next lead is a different request
+    and deserves its turn.
+
+    Everything else stops the pass. `None` means the client never got an
+    answer, so Bolna is unreachable and the next call would not fare better.
+    429 is rate limiting or the account's own concurrency ceiling: the queue is
+    already at the limit and hammering it is exactly wrong. 5xx is Bolna
+    failing on its side.
+    """
+    return status_code is not None and 400 <= status_code < 500 and status_code != 429
 
 
 def _detail(exc: HTTPException) -> tuple[str, str]:
@@ -107,13 +153,13 @@ async def _place_one(
     settings: Settings,
     client: BolnaClient | None,
     now: dt.datetime,
-) -> str:
+) -> Placement:
     session = ScopedSession(raw, workspace.id)
     hours = parse_calling_hours(settings.voice_calling_hours)
     lead = await session.get(Lead, row.lead_id)
     if lead is None or lead.deleted_at is not None:
         row.status, row.last_error = "SKIPPED", "The lead no longer exists"
-        return row.status
+        return Placement(row.status, fatal=False)
 
     leads = await system_lead_service(session, workspace)
     context = VoiceContextService(
@@ -150,6 +196,9 @@ async def _place_one(
         row = await _reload(raw, VoiceScheduledCall, row_id)
         lead = await _reload(raw, Lead, lead_id)
         code, message = _detail(exc)
+        # Only the two lead-specific refusals let the queue carry on. The
+        # rest are about the company and would refuse the next lead too.
+        fatal = True
         if code == "outside_calling_hours":
             row.status = "PENDING"
             row.due_at = clamp_to_hours(
@@ -159,6 +208,7 @@ async def _place_one(
         elif code in {"lead_excluded_from_ai_calls", "lead_has_no_phone"}:
             row.status, row.last_error = "SKIPPED", message
             await _note(session, lead, f"📅 Scheduled AI call not placed — {message}")
+            fatal = False
         elif row.attempts >= MAX_ATTEMPTS:
             row.status, row.last_error = "FAILED", message
             await _note(
@@ -168,21 +218,27 @@ async def _place_one(
             row.status, row.last_error = "PENDING", message
             row.due_at = now + _RETRY_AFTER
         await raw.commit()
-        return row.status
+        return Placement(row.status, fatal=fatal)
 
     call_id = outcome.execution.id
     error = outcome.error
     row = await _reload(raw, VoiceScheduledCall, row_id)
     row.call_id = call_id
     row.placed_at = now
+    fatal = False
     if error:
+        # Bolna took the request and refused it. Whether that refusal was
+        # about this number or about the account decides both how soon it is
+        # tried again and whether the rest of the queue gets its turn now.
+        about_this_number = _refusal_is_about_this_number(outcome.status_code)
         row.status = "PENDING" if attempts < MAX_ATTEMPTS else "FAILED"
         row.last_error = error
-        row.due_at = now + _RETRY_AFTER
+        row.due_at = now + (_RETRY_NUMBER_AFTER if about_this_number else _RETRY_AFTER)
+        fatal = not about_this_number
     else:
         row.status, row.last_error = "PLACED", None
     await raw.commit()
-    return row.status
+    return Placement(row.status, fatal=fatal)
 
 
 async def _account_calls_in_progress(raw: AsyncSession, now: dt.datetime) -> int:
@@ -256,7 +312,7 @@ async def place_due_calls(
                     ).scalar_one_or_none()
                     if row is None or row.status != "PENDING":
                         continue
-                    status = await _place_one(
+                    placement = await _place_one(
                         raw, workspace, row, settings=settings, client=caller, now=now
                     )
                 except Exception:
@@ -267,12 +323,14 @@ async def place_due_calls(
                     totals["failed"] += 1
                     break
             key = {"PLACED": "placed", "SKIPPED": "skipped", "FAILED": "failed"}.get(
-                status, "waiting"
+                placement.status, "waiting"
             )
             totals[key] += 1
-            if status == "PLACED":
+            if placement.status == "PLACED":
                 free -= 1
-            elif status != "SKIPPED":
+            elif placement.fatal:
+                # About the company, not this lead: the next one would be
+                # refused for the same reason, so stop and come back.
                 break
     return totals
 

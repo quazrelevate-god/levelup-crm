@@ -32,7 +32,12 @@ from tests.factories import WorkspaceFixture, build_workspace, login
 
 from app.auth.passwords import PasswordHasherService
 from app.config import Settings
-from app.integrations.bolna import BolnaSettings, RecordingBolnaClient
+from app.integrations.bolna import (
+    BolnaCallRequest,
+    BolnaCallResult,
+    BolnaSettings,
+    RecordingBolnaClient,
+)
 from app.models import VoiceScheduledCall
 from app.models.automation import WorkflowRun
 from app.models.work import Task
@@ -778,3 +783,106 @@ async def test_a_finished_ai_call_starts_workflows(
     )
 
     assert "Talked for 73s" in await _notes(api, ws, lead_id)
+
+
+class _RefusesOneNumber:
+    """Bolna, refusing exactly one recipient and taking every other call.
+
+    Stands in for the real failure: a number Bolna will not dial sitting in
+    the middle of a queue of good ones.
+    """
+
+    def __init__(self, *, bad_number: str, status_code: int = 400) -> None:
+        self.bad_number = bad_number
+        self.status_code = status_code
+        self.calls: list[BolnaCallRequest] = []
+        self._counter = 0
+
+    async def place_call(self, request: BolnaCallRequest) -> BolnaCallResult:
+        self.calls.append(request)
+        if request.recipient_phone_number == self.bad_number:
+            return BolnaCallResult(
+                execution_id=None,
+                status=None,
+                status_code=self.status_code,
+                error="Bolna answered 400: invalid recipient",
+            )
+        self._counter += 1
+        return BolnaCallResult(
+            execution_id=f"exec-ok-{self._counter:04d}", status="queued", status_code=200
+        )
+
+
+async def _queue_call(api: AsyncClient, ws: WorkspaceFixture, lead_id: str) -> None:
+    made = await api.post(
+        ws.path("/voice/scheduled-calls"),
+        headers=ws.owner.auth,
+        json={"lead_id": lead_id, "due_at": "2020-01-01T10:00:00+05:30"},
+    )
+    assert made.status_code == 201, made.text
+
+
+async def test_one_refused_number_does_not_stop_the_rest_of_the_queue(
+    api: AsyncClient,
+    ws: WorkspaceFixture,
+    session_factory: async_sessionmaker[AsyncSession],
+    worker_settings: Settings,
+    db_session: AsyncSession,
+) -> None:
+    """The reported defect: a rejected call stalled every number behind it.
+
+    `place_due_calls` broke out of the whole pass on anything that was not
+    PLACED or SKIPPED, which is right for an empty wallet or a Bolna outage —
+    the next lead would be refused identically — and wrong for one number
+    Bolna will not dial. A queue of thirty with ten slots free therefore
+    placed one call and stopped.
+    """
+    bad = "+919000007001"
+    leads = [
+        await _lead(api, ws, phone="+919000007000"),
+        await _lead(api, ws, phone=bad),
+        await _lead(api, ws, phone="+919000007002"),
+        await _lead(api, ws, phone="+919000007003"),
+    ]
+    for lead_id in leads:
+        await _queue_call(api, ws, lead_id)
+
+    phone = _RefusesOneNumber(bad_number=bad)
+    totals = await place_due_calls(session_factory, settings=worker_settings, client=phone)
+
+    # Every number was tried in this one pass, not just the ones before the
+    # refusal — and the three good ones went out.
+    assert [c.recipient_phone_number for c in phone.calls] == [
+        "+919000007000",
+        bad,
+        "+919000007002",
+        "+919000007003",
+    ]
+    assert totals["placed"] == 3
+    rows = (await db_session.execute(select(VoiceScheduledCall))).scalars().all()
+    assert sorted(r.status for r in rows) == ["PENDING", "PLACED", "PLACED", "PLACED"]
+
+
+async def test_an_unreachable_bolna_still_stops_the_pass(
+    api: AsyncClient,
+    ws: WorkspaceFixture,
+    session_factory: async_sessionmaker[AsyncSession],
+    worker_settings: Settings,
+) -> None:
+    """The other half: a refusal that is not about the number must still stop.
+
+    No status code means the client never got an answer. Marching through the
+    rest of the queue would place nothing and burn an attempt on every lead.
+    """
+    for phone_number in ("+919000008000", "+919000008001", "+919000008002"):
+        await _queue_call(api, ws, await _lead(api, ws, phone=phone_number))
+
+    down = RecordingBolnaClient(
+        result=BolnaCallResult(
+            execution_id=None, status=None, status_code=None, error="ConnectError: unreachable"
+        )
+    )
+    totals = await place_due_calls(session_factory, settings=worker_settings, client=down)
+
+    assert len(down.calls) == 1, "should have given up after the first refusal"
+    assert totals["placed"] == 0
