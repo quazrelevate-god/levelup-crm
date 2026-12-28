@@ -114,7 +114,17 @@ export function LeadTable({
             const lead = row.original
             switch (id) {
               case 'identity_value':
-                return <span className="font-medium">{lead.identity_value}</span>
+                // The workspace's first primary field — its name for this
+                // lead — falling back to the identity value when that field
+                // is empty or this reader cannot see it. The same thing the
+                // lead panel shows, so a row and the page it opens agree.
+                // The identity value stays in `title`, because it is what the
+                // search box matches on.
+                return (
+                  <span className="font-medium" title={lead.identity_value}>
+                    {toDisplayStringOr(lead.primary.h1, lead.identity_value)}
+                  </span>
+                )
               case 'stage_id':
                 return <StageCell lead={lead} stages={stages} />
               case 'rating':

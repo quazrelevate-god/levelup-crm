@@ -44,6 +44,17 @@ export interface UnreadCount {
 /** How often the badge re-checks. Long enough to be free, short enough to notice. */
 export const UNREAD_POLL_MS = 30_000
 
+/**
+ * How often it re-checks while an AI call is actually on the phone.
+ *
+ * Thirty seconds is right for a bell nobody is watching and wrong for the one
+ * moment somebody is: a call ends and the operator is looking at the screen
+ * waiting to see it land. This is the same bargain `useBulkCallStatus` already
+ * strikes — quick while something is happening, cheap the rest of the time —
+ * so an idle workspace pays nothing for it.
+ */
+export const UNREAD_POLL_LIVE_MS = 5_000
+
 const unreadKey = (workspaceId: string) => ['notifications', 'unread', workspaceId] as const
 const listKey = (workspaceId: string) => ['notifications', 'list', workspaceId] as const
 
@@ -51,11 +62,11 @@ function base(workspaceId: string): string {
   return `/workspaces/${workspaceId}/notifications`
 }
 
-export function useUnreadCount(workspaceId: string) {
+export function useUnreadCount(workspaceId: string, { live = false }: { live?: boolean } = {}) {
   return useQuery({
     queryKey: unreadKey(workspaceId),
     queryFn: () => api.get<UnreadCount>(`${base(workspaceId)}/unread-count`),
-    refetchInterval: UNREAD_POLL_MS,
+    refetchInterval: live ? UNREAD_POLL_LIVE_MS : UNREAD_POLL_MS,
     // A badge that keeps counting while the tab is in the background is
     // wasted requests; it refetches on focus instead.
     refetchIntervalInBackground: false,

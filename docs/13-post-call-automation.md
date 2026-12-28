@@ -204,9 +204,29 @@ older one.
 Only **extraction mappings** (docs/12) change lead fields. They run on
 successful calls only, skip empty or whitespace values, skip values equal to
 what is already stored, never rewrite the identity field, and go through the
-API key's field permissions. Each pass is its own undoable changeset. The
-pipeline stage is **not** changed automatically; stage semantics stay with the
-workspace's own configured workflow.
+API key's field permissions. Each pass is its own undoable changeset.
+
+### The stage
+
+Off until a workspace asks for it, and narrow when it is on.
+
+`PUT /settings/voice-outcome-stages` takes **two different active stages** —
+one for an answered call, one for an unanswered one. Both are required: a
+half-configured mapping would move one outcome and silently drop the other,
+which reads as a bug rather than as a choice. A workspace whose pipeline has
+only one active stage has to add the second before any of this can be set, and
+that is the step most people trip over first.
+
+With it set, a finished call moves the lead **only out of the initial stage**,
+in its own `AUTOMATION` changeset so the move can be undone without undoing
+the call log. A lead already past the initial stage is left alone, with one
+exception: a call first read as unanswered and then proved otherwise by a
+later delivery corrects its own earlier move, and only if nobody has touched
+the stage by hand since. Test calls never move anything.
+
+Stage *ids* are stored, never labels — "Contacted" is the customer's word, not
+the product's — and the notification the move raises names the stage by
+resolving that id in the reader's own workspace (docs/27 §2).
 
 ## 8. Configuration
 

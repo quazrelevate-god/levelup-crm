@@ -49,6 +49,24 @@ Three consequences worth knowing:
   reader cannot see, still appears — it just stops naming anybody. Dropping it
   instead would leave an unread count that could never be cleared.
 
+### A completed call says what it changed
+
+`AI_CALL_COMPLETED` carries two things in `context`: the id of the stage the
+call moved the lead to, if it moved one, and how many extracted values were
+written back. Both become a clause in the sentence — "AI call completed for
+Sakthi — moved to Contacted, 2 details updated from the call."
+
+Both obey the same rule as everything else here. The stage is stored as an
+**id** and its label is looked up in the reader's own workspace at read time,
+so a renamed stage reads correctly and a stale id simply drops the clause
+rather than costing the rest of the sentence. The write-backs are a **count**,
+never field keys or values, for exactly the reason the mismatch notification
+gives below.
+
+This is also what the pop-up shows (§5), which is why it is worth the two
+extra keys: a toast that only said "a call ended" would send the reader to the
+lead to find out whether anything happened.
+
 ### The mismatch notification counts rather than names
 
 `EXTRACTION_MISMATCH` says "3 extracted values were not applied automatically",
@@ -121,7 +139,7 @@ Polling, not a websocket.
 
 | What | Interval | Why |
 |---|---|---|
-| Unread count | 30s | A `count(*)` over a partial index. Nearly free. |
+| Unread count | 30s, or 5s while a call is in flight | A `count(*)` over a partial index. Nearly free. |
 | Lead list | 60s | Filters and projects a page of leads — the expensive one. |
 | Notification list | on open | Not fetched until the dropdown opens. |
 
@@ -135,6 +153,29 @@ same reason (commit `a2183a4`).
 
 `placeholderData` on the lead search is what makes the list poll invisible: a
 refetch swaps rows in place instead of flashing an empty table every minute.
+
+### The call pop-up
+
+`CallToasts` (mounted once in `AppLayout`) shows a toast when an AI call
+finishes while the tab is open. The operator is usually doing something else
+when a call ends, and the two things they want — whose call, and what it
+changed — are already in the notification's rendered `message`.
+
+Three properties worth keeping:
+
+- **It renders nothing of its own.** The sentence is the server's, built per
+  reader through `LeadService.project`, so a toast cannot show a field this
+  member has no View on. The component decides *when*, never *what*.
+- **It adds no poll.** It watches the unread count the bell already polls and
+  fetches the list only when that number rises. The count polls at 5s instead
+  of 30s while `bulk.on_calls` or `bulk.waiting` is non-zero, which is what
+  makes a finished call appear in seconds; an idle workspace pays nothing.
+- **Unread is not the test.** A toast is shown once per tab, for calls that
+  finish *while that tab is open*. Reading a notification elsewhere must not
+  re-pop it here, and yesterday's six unread must not avalanche at login.
+
+At most three are on screen at once, and each clears itself after twelve
+seconds. Clicking one goes where the bell goes: the call page.
 
 ### `?lead=` deep links
 

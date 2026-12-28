@@ -101,6 +101,64 @@ class TestRendering:
         assert rendered.message.startswith(f"AI call completed for {NAME}.")
         assert "summary" in rendered.message
 
+    def test_a_completed_call_says_what_it_changed(self) -> None:
+        """The whole point of the pop-up: the change, not just the event."""
+        stage = uuid.uuid4()
+        rendered = render(
+            _row(NotificationKind.AI_CALL_COMPLETED, stage_id=str(stage), written=2),
+            projected=_projected(),
+            stage_labels={str(stage): "Contacted"},
+        )
+        assert rendered.message == (
+            f"AI call completed for {NAME} — moved to Contacted, 2 details updated from the call."
+        )
+
+    def test_one_write_back_is_not_called_details(self) -> None:
+        rendered = render(
+            _row(NotificationKind.AI_CALL_COMPLETED, written=1),
+            projected=_projected(),
+        )
+        assert rendered.message == f"AI call completed for {NAME} — 1 detail updated from the call."
+
+    def test_a_stage_this_workspace_no_longer_has_drops_the_clause(self) -> None:
+        """A renamed, archived or foreign stage id must not cost the sentence.
+
+        The id is resolved against the reader's own workspace, so an id that
+        resolves to nothing is the same as no stage: the rest still reads.
+        """
+        rendered = render(
+            _row(NotificationKind.AI_CALL_COMPLETED, stage_id=str(uuid.uuid4()), written=0),
+            projected=_projected(),
+            stage_labels={},
+        )
+        assert rendered.message.startswith(f"AI call completed for {NAME}.")
+        assert "moved to" not in rendered.message
+
+    def test_a_call_that_changed_nothing_still_points_at_the_summary(self) -> None:
+        """No stage move and no write-back is the ordinary repeat call."""
+        rendered = render(
+            _row(NotificationKind.AI_CALL_COMPLETED, stage_id=None, written=0),
+            projected=_projected(),
+            stage_labels={},
+        )
+        assert rendered.message.startswith(f"AI call completed for {NAME}.")
+        assert "summary" in rendered.message
+
+    def test_the_change_never_names_a_field(self) -> None:
+        """A count, never a key or a value — the rule 3 line this sits on.
+
+        The writer's View grants must not travel to a later reader, so what
+        was written is reported as a number. `_projected` carries a field the
+        reader can see precisely so its value appearing here would fail.
+        """
+        rendered = render(
+            _row(NotificationKind.AI_CALL_COMPLETED, written=3),
+            projected=_projected(h1=NAME),
+            stage_labels={},
+        )
+        assert "name" not in rendered.message
+        assert PHONE not in rendered.message
+
     def test_a_failed_call_carries_the_providers_own_word(self) -> None:
         rendered = render(
             _row(NotificationKind.AI_CALL_FAILED, reason="Provider status: no-answer."),
@@ -152,8 +210,7 @@ class TestRendering:
             _row(NotificationKind.EXTRACTION_MISMATCH, pending=1), projected=_projected()
         )
         assert rendered.message == (
-            f"AI extraction for {NAME} needs verification — 1 extracted value is "
-            "awaiting review."
+            f"AI extraction for {NAME} needs verification — 1 extracted value is awaiting review."
         )
 
     def test_a_mismatch_with_no_count_still_reads(self) -> None:
@@ -597,6 +654,73 @@ async def test_a_completed_ai_call_notifies_the_member_who_placed_it(
     items = (await api.get(ws.path("/notifications"), headers=ws.owner.auth)).json()["items"]
     completed = next(item for item in items if item["kind"] == "AI_CALL_COMPLETED")
     assert completed["call_id"] is not None
+    assert NAME in completed["message"]
+
+
+@pytest.mark.integration
+async def test_the_notification_names_the_stage_the_call_moved_the_lead_to(
+    api: AsyncClient,
+    db_session: AsyncSession,
+    ws: WorkspaceFixture,
+    bolna: RecordingBolnaClient,
+) -> None:
+    """End to end: the stage the webhook moved the lead to reaches the reader.
+
+    The id travels in the notification's context and the *label* is resolved
+    against this workspace's own pipeline when the row is read, so this is the
+    test that the two halves meet. It is also what the pop-up says: a member
+    who was not watching learns what the call changed without opening the lead.
+    """
+    pipeline = (await api.get(ws.path("/settings/stages"), headers=ws.owner.auth)).json()
+    answered = pipeline["active"][0]
+    # The mapping needs two *different* active stages, so a workspace with one
+    # has to add the second before any of this works. Worth having in the test
+    # rather than only in the schema's docstring: it is the step a workspace
+    # trips over first.
+    second = await api.post(
+        ws.path("/settings/stages"),
+        headers=ws.owner.auth,
+        json={"label": "No answer", "color": "#6b7280"},
+    )
+    assert second.status_code == 201, second.text
+    saved = await api.put(
+        ws.path("/settings/voice-outcome-stages"),
+        headers=ws.owner.auth,
+        json={"answered": answered["id"], "unanswered": second.json()["id"]},
+    )
+    assert saved.status_code == 200, saved.text
+
+    key_response = await api.post(
+        ws.path("/settings/api-keys"),
+        headers=ws.owner.auth,
+        json={"name": "Bolna webhook", "permission_template_id": str(ws.templates["Root"].id)},
+    )
+    assert key_response.status_code == 201, key_response.text
+    key = str(key_response.json()["key"])
+
+    lead = await _lead(api, ws)
+    triggered = await api.post(
+        ws.path("/voice/calls"), headers=ws.owner.auth, json={"lead_id": lead["id"]}
+    )
+    assert triggered.status_code == 200, triggered.text
+
+    delivered = await api.post(
+        f"/api/v1/voice/bolna/{key}",
+        json={
+            "id": str(triggered.json()["execution_id"]),
+            "status": "completed",
+            "summary": "Rahul is interested.",
+            "transcript": "…",
+            "conversation_duration": 154,
+            "telephony_data": {"to_number": PHONE},
+        },
+    )
+    assert delivered.status_code == 200, delivered.text
+
+    await login(api, ws.owner)
+    items = (await api.get(ws.path("/notifications"), headers=ws.owner.auth)).json()["items"]
+    completed = next(item for item in items if item["kind"] == "AI_CALL_COMPLETED")
+    assert f"moved to {answered['label']}" in completed["message"]
     assert NAME in completed["message"]
 
 

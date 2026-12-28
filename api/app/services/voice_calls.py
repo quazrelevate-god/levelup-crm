@@ -1453,8 +1453,9 @@ class VoiceCallService:
         # The stage the outcome implies, in its own AUTOMATION changeset so an
         # operator can undo the move without undoing the call log. Never for a
         # test call: it was a tester on the phone, not the lead.
+        moved_to: uuid.UUID | None = None
         if not row.is_test:
-            await self._move_stage_for_outcome(lead, call)
+            moved_to = await self._move_stage_for_outcome(lead, call)
             await self._after_call(
                 lead,
                 row,
@@ -1485,7 +1486,21 @@ class VoiceCallService:
             )
         else:
             notifier.add(
-                kind=NotificationKind.AI_CALL_COMPLETED, lead=lead, call_id=row.id
+                kind=NotificationKind.AI_CALL_COMPLETED,
+                lead=lead,
+                call_id=row.id,
+                # What the call actually changed, so the reader does not have
+                # to open the lead to find out whether anything did.
+                #
+                # An id and a count, never a label or a value: the stage's
+                # label is the workspace's word and is resolved when the
+                # notification is read (docs/27 §2), and naming the written
+                # fields would carry this writer's View grants to every later
+                # reader — the same reason EXTRACTION_MISMATCH reports a count.
+                context={
+                    "stage_id": str(moved_to) if moved_to is not None else None,
+                    "written": len(extraction.written),
+                },
             )
             # A second, separate notification rather than a longer first one:
             # "the call is done" and "the CRM would not accept what the AI

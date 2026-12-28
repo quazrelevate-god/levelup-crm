@@ -23,8 +23,10 @@ import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
 
 from app.errors import api_error
+from app.models.pipeline import Stage
 from app.schemas.common import Page, PageParams, page_params
 from app.schemas.notification import (
     NotificationMarkRead,
@@ -79,6 +81,12 @@ async def list_notifications(
     """
     rows = await service.recent(limit=params.limit, offset=params.offset)
     total = await service.total()
+    # One query for the whole page. A notification naming a stage is the
+    # common case on this page, and the pipeline is a handful of rows.
+    stage_labels = {
+        str(stage.id): stage.label
+        for stage in (await scope.session.execute(select(Stage))).scalars()
+    }
 
     projected_by_lead: dict[str, dict[str, Any] | None] = {}
     items: list[NotificationRead] = []
@@ -89,7 +97,7 @@ async def list_notifications(
             if key not in projected_by_lead:
                 projected_by_lead[key] = await _project(leads, row.lead_id)
             projected = projected_by_lead[key]
-        rendered = render(row, projected=projected)
+        rendered = render(row, projected=projected, stage_labels=stage_labels)
         items.append(
             NotificationRead(
                 id=row.id,

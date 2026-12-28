@@ -32,6 +32,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 from sqlalchemy import func, select, update
@@ -211,7 +212,12 @@ class NotificationService:
 # --- rendering ---------------------------------------------------------------
 
 
-def render(notification: Notification, *, projected: dict[str, Any] | None) -> RenderedNotification:
+def render(
+    notification: Notification,
+    *,
+    projected: dict[str, Any] | None,
+    stage_labels: Mapping[str, str] | None = None,
+) -> RenderedNotification:
     """Build the sentence from what this reader is allowed to see.
 
     `projected` is `LeadService.project(lead)` — already View-filtered — or
@@ -219,6 +225,10 @@ def render(notification: Notification, *, projected: dict[str, Any] | None) -> R
     reader. A notification whose lead it cannot name still says what happened;
     it just stops naming anybody. That is the right degradation: suppressing
     the row entirely would make an unread count that can never be cleared.
+
+    `stage_labels` maps stage id to this workspace's label for it. Optional,
+    and an absent or unknown id simply drops that clause: a renamed or archived
+    stage must not cost the reader the rest of the sentence.
     """
     headline = _headline(projected)
     who = headline or "a lead"
@@ -229,10 +239,26 @@ def render(notification: Notification, *, projected: dict[str, Any] | None) -> R
         if extra:
             message = f"{message} ({extra})"
     elif notification.kind is NotificationKind.AI_CALL_COMPLETED:
-        message = (
-            f"AI call completed for {who}. The call summary and any extracted "
-            "information are now available."
-        )
+        # What the call changed, when it changed anything. The stage is named
+        # by resolving the id the writer stored against this workspace's own
+        # stages, never by a label the writer baked in; the write-backs are a
+        # count, for the reason EXTRACTION_MISMATCH gives below.
+        changes: list[str] = []
+        stage_id = notification.context.get("stage_id")
+        label = (stage_labels or {}).get(str(stage_id)) if stage_id else None
+        if label:
+            changes.append(f"moved to {label}")
+        count = notification.context.get("written")
+        if isinstance(count, int) and count > 0:
+            noun = "detail" if count == 1 else "details"
+            changes.append(f"{count} {noun} updated from the call")
+        if changes:
+            message = f"AI call completed for {who} — {', '.join(changes)}."
+        else:
+            message = (
+                f"AI call completed for {who}. The call summary and any extracted "
+                "information are now available."
+            )
     elif notification.kind is NotificationKind.AI_CALL_FAILED:
         reason = notification.context.get("reason")
         message = f"AI call failed for {who}."

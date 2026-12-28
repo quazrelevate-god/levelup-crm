@@ -15,7 +15,10 @@ export interface BuiltinColumn {
 }
 
 export const BUILTIN_COLUMNS: readonly BuiltinColumn[] = [
-  { id: 'identity_value', label: 'Identifier' },
+  // Headed "Lead", not "Identifier": the cell shows the workspace's first
+  // primary field — its name for the lead — and only falls back to the
+  // identity value when that is empty.
+  { id: 'identity_value', label: 'Lead' },
   { id: 'stage_id', label: 'Stage' },
   { id: 'assignee_id', label: 'Assignee' },
   { id: 'score', label: 'Score' },

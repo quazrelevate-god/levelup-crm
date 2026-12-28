@@ -5,6 +5,7 @@ import { Crown, Menu, Settings2, X } from 'lucide-react'
 import { MarbiMark, MarbiWordmark } from '@/components/brand/MarbiLogo'
 import { Button } from '@/components/ui/button'
 import { useAuth } from '@/features/auth/context'
+import { CallToasts } from '@/features/notifications/CallToasts'
 import { NotificationBell } from '@/features/notifications/NotificationBell'
 import { ThemeToggle } from '@/features/theme/ThemeToggle'
 import { WalletBadge } from '@/features/wallet/WalletBadge'
@@ -264,6 +265,9 @@ export function AppLayout() {
           </div>
         </main>
       </div>
+      {/* Outside the scrolling pane, so a finished call is seen wherever the
+          operator happens to be in the app. */}
+      <CallToasts workspaceId={activeWorkspaceId} />
     </div>
   )
 }
