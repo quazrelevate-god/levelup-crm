@@ -1,6 +1,6 @@
 # 30 — Calling new leads automatically, and ringing back the ones who missed
 
-Two automations, one switch, on the **Dashboard**. Off until somebody turns
+Two automations, one switch, in the lead list's toolbar, beside **AI call**. Off until somebody turns
 them on: nothing in this CRM dials a person on its own until a person decides
 it may.
 
@@ -68,7 +68,7 @@ scheduled call: `ScheduledCallService.schedule` clamps them all.
 | `VoiceCallService._retry_unanswered` | the retry, booked as the call is logged |
 | `source` | `AUTO` and `RETRY` join CALLBACK, WORKFLOW, MANUAL and BULK |
 
-Both endpoints need workspace admin. The dashboard card is hidden from
+Both endpoints need workspace admin. The toolbar switch is hidden from
 everybody else rather than shown and refused.
 
 ## What is not built

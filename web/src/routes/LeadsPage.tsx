@@ -52,6 +52,7 @@ import {
   useTableLayout,
 } from '@/features/filters/api'
 import { FilterBuilder } from '@/features/filters/FilterBuilder'
+import { AutoCallToggle } from '@/features/automation/AutoCallToggle'
 import { BulkAiCall } from '@/features/calls/BulkAiCall'
 import { useCreateLead, useLead, useMessageTemplates } from '@/features/leads/api'
 import { ColumnPicker } from '@/features/leads/ColumnPicker'
@@ -448,6 +449,7 @@ export function LeadsPage() {
               </Button>
             </>
           ) : null}
+          <AutoCallToggle workspaceId={workspaceId} />
           <BulkAiCall
             workspaceId={workspaceId}
             selectedIds={selectedIds}

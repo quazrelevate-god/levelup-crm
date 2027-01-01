@@ -21,7 +21,6 @@ import type { Bucket, DashboardWidget, LeadField } from '@/api/types'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Select } from '@/components/ui/select'
-import { AutoCallCard } from '@/features/automation/AutoCallCard'
 import { useAuth } from '@/features/auth/context'
 import { useLeadFields } from '@/features/fields/api'
 import { BarChart } from '@/features/reports/BarChart'
@@ -141,7 +140,6 @@ export function DashboardPage() {
         </div>
       </header>
 
-      <AutoCallCard workspaceId={workspaceId} />
 
       {dashboards.isError ? (
         <p role="alert" className="text-destructive text-sm">
