@@ -12,7 +12,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react'
-import { GitBranch, History, PhoneCall, Table2 } from 'lucide-react'
+import { GitBranch, History, PhoneCall, Table2, Trash2 } from 'lucide-react'
 
 import { ApiError } from '@/api/client'
 import type {
@@ -45,8 +45,10 @@ import { useActionFieldTypes } from '@/features/fields/api'
 import { FieldInput } from '@/features/fields/FieldInput'
 import { inputTypeForWidget } from '@/features/fields/renderers'
 import { toDisplayString, toDisplayStringOr } from '@/lib/format'
+import { usePermissions } from '@/features/auth/usePermissions'
 import {
   useAddNote,
+  useDeleteLead,
   useLeadTimeline,
   useLogCall,
   useLogCustomAction,
@@ -185,6 +187,10 @@ const ACTION_MESSAGES: Record<string, string> = {
   insufficient_permissions: 'Your permission template does not allow placing calls.',
 }
 
+const DELETE_MESSAGES: Record<string, string> = {
+  insufficient_permissions: 'Your permission template does not allow deleting leads.',
+}
+
 function message(cause: unknown): string {
   if (!(cause instanceof ApiError)) return 'That action failed.'
   // The wallet refuses a call it cannot cover (docs/14). Say how short it is,
@@ -227,6 +233,9 @@ export function LeadDetail({
   const [draft, setDraft] = useState<Record<string, unknown>>({})
   const [error, setError] = useState<string | null>(null)
   const [note, setNote] = useState('')
+  // Two-step, in the header rather than a modal: the first click only arms it,
+  // so a mis-click on a panel full of buttons cannot take a lead off the board.
+  const [armedToDelete, setArmedToDelete] = useState(false)
   const [rendered, setRendered] = useState<RenderedTemplate | null>(null)
   // Kept separate from `error` so a started call reads as a success rather
   // than sharing the panel's red alert line.
@@ -278,6 +287,26 @@ export function LeadDetail({
   const logCustom = useLogCustomAction(workspaceId)
   const recordMessage = useRecordMessage(workspaceId)
   const renderTemplate = useRenderTemplate(workspaceId)
+  const removeLead = useDeleteLead(workspaceId)
+  // The same capability the DELETE endpoint asks for, so the button is only
+  // hidden where the server would refuse it anyway.
+  const canDelete = usePermissions().can('leads', 'admin_access')
+
+  async function handleDelete() {
+    setError(null)
+    try {
+      await removeLead.mutateAsync({ leadId: lead.id })
+      // The panel is showing a lead that is no longer on the board.
+      onClose()
+    } catch (cause) {
+      setArmedToDelete(false)
+      setError(
+        cause instanceof ApiError
+          ? (DELETE_MESSAGES[cause.code] ?? message(cause))
+          : 'Deleting that lead failed.',
+      )
+    }
+  }
 
   // Reset the draft whenever a different lead is opened, so edits never bleed
   // from one record into the next.
@@ -428,9 +457,41 @@ export function LeadDetail({
             {toDisplayString(lead.primary.h2)} · score {lead.score}
           </p>
         </div>
-        <Button variant="ghost" size="sm" onClick={onClose}>
-          Close
-        </Button>
+        <div className="flex items-center gap-2">
+          {canDelete ? (
+            armedToDelete ? (
+              <span className="flex items-center gap-2">
+                <span className="text-muted-foreground text-xs">Delete this lead?</span>
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  disabled={removeLead.isPending}
+                  onClick={() => void handleDelete()}
+                  data-testid="lead-delete-confirm"
+                >
+                  {removeLead.isPending ? 'Deleting…' : 'Yes, delete'}
+                </Button>
+                <Button variant="ghost" size="sm" onClick={() => setArmedToDelete(false)}>
+                  Keep
+                </Button>
+              </span>
+            ) : (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setArmedToDelete(true)}
+                data-testid="lead-delete"
+                aria-label="Delete this lead"
+                title="Delete this lead"
+              >
+                <Trash2 className="size-4" aria-hidden="true" />
+              </Button>
+            )
+          ) : null}
+          <Button variant="ghost" size="sm" onClick={onClose}>
+            Close
+          </Button>
+        </div>
       </header>
 
       {error ? (

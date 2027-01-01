@@ -348,7 +348,10 @@ async def delete_lead(
     scope: Annotated[WorkspaceScope, Depends(require_workspace)],
     service: Annotated[LeadService, Depends(_lead_service)],
 ) -> None:
-    _require(scope, "add_or_update")
+    # Deleting is not editing. A template that may correct a phone number must
+    # not thereby be able to take a lead off the board, so this asks for the
+    # admin capability rather than `add_or_update`.
+    _require(scope, "admin_access")
     await service.soft_delete(lead_id)
     await scope.session.commit()
 
