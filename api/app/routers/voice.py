@@ -53,6 +53,7 @@ from app.integrations.bolna import (
 from app.models.billing import VoiceNumberRequest
 from app.models.field import LeadField
 from app.models.lead import Lead
+from app.models.pipeline import Stage
 from app.models.user import User
 from app.models.voice import VoiceScheduledCall
 from app.permissions import FieldProjectionService, FieldWriteFilter, load_grants
@@ -65,6 +66,7 @@ from app.schemas.voice import (
     BulkCallStatus,
     BulkCallStop,
     BulkCallStopped,
+    ConfirmSweepSetting,
     ExtractionRead,
     NumberRequestCreate,
     NumberRequestFulfil,
@@ -110,9 +112,11 @@ from app.services.voice_recordings import call_ending, open_recording, recording
 from app.services.voice_settings import (
     read_auto_call,
     read_auto_callback,
+    read_confirm_sweep,
     read_retry_unanswered,
     write_auto_call,
     write_auto_callback,
+    write_confirm_sweep,
     write_retry_unanswered,
 )
 from app.services.voice_variables import variable_catalogue
@@ -1448,3 +1452,71 @@ async def put_auto_call(
     scope.workspace.settings = settings
     await scope.session.commit()
     return await get_auto_call(scope)
+
+
+@router.get(
+    "/settings/voice-confirm-sweep",
+    response_model=ConfirmSweepSetting,
+    summary="The day's last pass over the leads who said they would come back",
+)
+async def get_confirm_sweep(
+    scope: Annotated[WorkspaceScope, Depends(require_workspace_admin)],
+) -> ConfirmSweepSetting:
+    enabled, stage_id, minutes = read_confirm_sweep(scope.workspace.settings)
+    waiting = 0
+    if stage_id is not None:
+        waiting = int(
+            (
+                await scope.session.execute(
+                    select(func.count())
+                    .select_from(Lead)
+                    .where(
+                        Lead.workspace_id == scope.session.workspace_id,
+                        Lead.stage_id == stage_id,
+                        Lead.deleted_at.is_(None),
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+    return ConfirmSweepSetting(
+        enabled=enabled,
+        stage_id=stage_id,
+        minutes_before_end=minutes,
+        waiting=waiting,
+    )
+
+
+@router.put(
+    "/settings/voice-confirm-sweep",
+    response_model=ConfirmSweepSetting,
+    summary="Switch the end-of-day confirmation pass on or off",
+)
+async def put_confirm_sweep(
+    payload: ConfirmSweepSetting,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace_admin)],
+) -> ConfirmSweepSetting:
+    """The stage must be one of this workspace's own, and it must exist.
+
+    A stage id from another workspace, or one that has been deleted, would
+    leave the pass silently queueing nothing — which looks exactly like a
+    quiet evening and would be found out weeks later.
+    """
+    if payload.enabled and payload.stage_id is None:
+        raise api_error(422, "stage_required", "Choose the stage the pass should ring")
+    if payload.stage_id is not None:
+        stage = (
+            await scope.session.execute(
+                scope.session.select(Stage).where(Stage.id == payload.stage_id)
+            )
+        ).scalar_one_or_none()
+        if stage is None:
+            raise api_error(422, "unknown_stage", "That stage is not in this workspace")
+    scope.workspace.settings = write_confirm_sweep(
+        scope.workspace.settings,
+        enabled=payload.enabled,
+        stage_id=payload.stage_id,
+        minutes_before_end=payload.minutes_before_end,
+    )
+    await scope.session.commit()
+    return await get_confirm_sweep(scope)

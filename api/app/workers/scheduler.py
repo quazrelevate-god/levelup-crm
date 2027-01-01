@@ -37,6 +37,7 @@ from app.services.email import build_sender
 from app.services.number_requests import NumberRequestService
 from app.services.scheduled_call_runner import (
     enqueue_auto_calls,
+    enqueue_confirmation_sweep,
     place_due_calls,
     resume_waiting_runs,
 )
@@ -133,7 +134,8 @@ async def heartbeat(ctx: dict[str, Any]) -> str:
 
 
 async def place_calls(ctx: dict[str, Any]) -> dict[str, int]:
-    """Queue the new leads, then place whatever is due (docs/22, docs/30).
+    """Queue the new leads and the day's last confirmations, then place what is
+    due (docs/22, docs/30, docs/31).
 
     One job rather than two crons, and in this order, so a lead that arrives
     between passes is queued and dialled in the same minute. Queuing writes
@@ -143,13 +145,23 @@ async def place_calls(ctx: dict[str, Any]) -> dict[str, int]:
     A failure to queue must not stop the calls already waiting, so it is
     logged and the pass carries on.
     """
+    config = get_settings()
     queued: dict[str, int] = {}
     try:
         queued = await enqueue_auto_calls(ctx["session_factory"])
     except Exception:
         logger.exception("voice.auto_call pass failed")
-    placed = await place_due_calls(ctx["session_factory"], settings=get_settings())
-    return {**placed, "auto_queued": queued.get("queued", 0)}
+    swept: dict[str, int] = {}
+    try:
+        swept = await enqueue_confirmation_sweep(ctx["session_factory"], settings=config)
+    except Exception:
+        logger.exception("voice.sweep pass failed")
+    placed = await place_due_calls(ctx["session_factory"], settings=config)
+    return {
+        **placed,
+        "auto_queued": queued.get("queued", 0),
+        "sweep_queued": swept.get("queued", 0),
+    }
 
 
 async def resume_runs(ctx: dict[str, Any]) -> dict[str, int]:

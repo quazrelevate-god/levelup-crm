@@ -29,6 +29,7 @@ import logging
 import uuid
 from collections.abc import Callable
 from typing import Any, NamedTuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from fastapi import HTTPException
@@ -48,7 +49,7 @@ from app.services.system_filters import system_lead_service
 from app.services.voice_calls import VoiceCallService
 from app.services.voice_context import VoiceContextService
 from app.services.voice_hours import parse_calling_hours
-from app.services.voice_settings import read_auto_call
+from app.services.voice_settings import read_auto_call, read_confirm_sweep
 from app.services.workflows import WorkflowEngine
 from app.tenancy.session import ScopedSession
 
@@ -56,6 +57,8 @@ __all__ = [
     "MAX_ATTEMPTS",
     "Placement",
     "calls_in_progress",
+    "enqueue_auto_calls",
+    "enqueue_confirmation_sweep",
     "place_due_calls",
     "resume_waiting_runs",
 ]
@@ -344,6 +347,110 @@ async def enqueue_auto_calls(
             totals["queued"] += len(leads)
             totals["companies"] += 1
             logger.info("voice.auto_call queued %s new leads for %s", len(leads), workspace_id)
+    return totals
+
+
+async def enqueue_confirmation_sweep(
+    factory: async_sessionmaker[Any],
+    *,
+    settings: Settings,
+    clock: Callable[[], dt.datetime] | None = None,
+    at_most: int = 500,
+) -> dict[str, int]:
+    """Ring the leads who said they would come back to you, before the day ends.
+
+    A lead who answered "let me ask my parents" is parked in a stage the
+    workspace nominates and rung again a few hours later. Some of those calls
+    go unanswered too, and the day runs out. This is the last pass: a while
+    before calling hours close, every lead still sitting in that stage is
+    queued once more, so nobody is left overnight on a promise nobody chased.
+
+    **Once per lead per local day.** The tick runs every minute and the window
+    is hours wide, so the guard is a `SWEEP` row for that lead since local
+    midnight — not a marker on the workspace, which would make one lead added
+    at five o'clock wait until tomorrow. A lead already waiting for any call
+    is left alone; it is about to be rung anyway.
+
+    With no calling hours configured there is no end to count back from, and
+    the pass stays quiet rather than inventing one.
+    """
+    now = (clock or (lambda: dt.datetime.now(dt.UTC)))()
+    totals = {"queued": 0, "companies": 0}
+    window = parse_calling_hours(settings.voice_calling_hours)
+    if window is None:
+        return totals
+
+    async with factory() as raw:
+        companies = list(
+            (await raw.execute(select(Workspace).where(Workspace.is_active.is_(True))))
+            .scalars()
+            .all()
+        )
+
+    for company in companies:
+        enabled, stage_id, minutes = read_confirm_sweep(company.settings)
+        if not enabled or stage_id is None:
+            continue
+        try:
+            local = now.astimezone(ZoneInfo(company.timezone))
+        except ZoneInfoNotFoundError:  # pragma: no cover - a bad tz is the admin's to fix
+            logger.warning("voice.sweep unknown timezone %r", company.timezone)
+            continue
+        closes = local.replace(
+            hour=window[1].hour, minute=window[1].minute, second=0, microsecond=0
+        )
+        if not closes - dt.timedelta(minutes=minutes) <= local < closes:
+            continue
+        midnight = local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(dt.UTC)
+
+        async with factory() as raw:
+            swept = select(VoiceScheduledCall.id).where(
+                VoiceScheduledCall.lead_id == Lead.id,
+                VoiceScheduledCall.workspace_id == company.id,
+                VoiceScheduledCall.source == "SWEEP",
+                VoiceScheduledCall.created_at >= midnight,
+            )
+            waiting = select(VoiceScheduledCall.id).where(
+                VoiceScheduledCall.lead_id == Lead.id,
+                VoiceScheduledCall.workspace_id == company.id,
+                VoiceScheduledCall.status == "PENDING",
+            )
+            leads = list(
+                (
+                    await raw.execute(
+                        select(Lead)
+                        .where(
+                            Lead.workspace_id == company.id,
+                            Lead.stage_id == stage_id,
+                            Lead.deleted_at.is_(None),
+                            ~swept.exists(),
+                            ~waiting.exists(),
+                        )
+                        .order_by(Lead.created_at)
+                        .limit(at_most)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not leads:
+                continue
+            for lead in leads:
+                raw.add(
+                    VoiceScheduledCall(
+                        workspace_id=company.id,
+                        lead_id=lead.id,
+                        due_at=now,
+                        status="PENDING",
+                        source="SWEEP",
+                        purpose=VoiceCallPurpose.FOLLOWUP.value,
+                        reason="Still to confirm, and calling hours close soon",
+                    )
+                )
+            await raw.commit()
+            totals["queued"] += len(leads)
+            totals["companies"] += 1
+            logger.info("voice.sweep queued %s leads for %s", len(leads), company.id)
     return totals
 
 

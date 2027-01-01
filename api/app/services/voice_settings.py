@@ -22,14 +22,19 @@ __all__ = [
     "RETRY_DEFAULT_ATTEMPTS",
     "RETRY_DEFAULT_MINUTES",
     "RETRY_MAX_ATTEMPTS",
+    "SWEEP_DEFAULT_MINUTES",
+    "SWEEP_MAX_MINUTES",
     "VOICE_AUTO_CALL",
+    "VOICE_CONFIRM_SWEEP",
     "VOICE_OUTCOME_STAGES",
     "VOICE_RETRY_UNANSWERED",
     "clear_outcome_stages",
     "read_auto_call",
+    "read_confirm_sweep",
     "read_outcome_stages",
     "read_retry_unanswered",
     "write_auto_call",
+    "write_confirm_sweep",
     "write_outcome_stages",
     "write_retry_unanswered",
 ]
@@ -195,5 +200,72 @@ def write_retry_unanswered(
         "enabled": enabled,
         "after_minutes": after_minutes,
         "max_attempts": max_attempts,
+    }
+    return existing
+
+
+#: Ring the leads who said they would come back to you, before the day ends.
+#: `{"enabled": bool, "stage_id": str | None, "minutes_before_end": int}`
+#:
+#: A lead who answered "let me ask my parents" is parked in a stage of the
+#: workspace's choosing and rung again a few hours later. Some of those calls
+#: are not answered either, and the day runs out. This is the last pass: a
+#: while before calling hours close, every lead still sitting in that stage is
+#: queued once more, so nobody is left hanging overnight on a promise.
+#:
+#: **The stage is an id the workspace picks**, like the outcome stages above.
+#: "Yet to Confirm" is this customer's word; the product has no opinion about
+#: it and will not invent the stage. No stage chosen means the pass does
+#: nothing, which is also what `enabled: false` means.
+#:
+#: `minutes_before_end` is counted back from the deployment's calling-hours
+#: end in the **workspace's** timezone. With no calling hours configured there
+#: is no end to count back from, and the pass stays quiet rather than guessing
+#: one.
+VOICE_CONFIRM_SWEEP = "voice_confirm_sweep"
+
+#: Two hours before close: long enough that an unanswered sweep call can still
+#: be retried once inside the window, short enough to be the end of the day.
+SWEEP_DEFAULT_MINUTES = 120
+SWEEP_MAX_MINUTES = 480
+
+
+def read_confirm_sweep(settings: Any) -> tuple[bool, uuid.UUID | None, int]:
+    """`(enabled, stage_id, minutes_before_end)`; tolerant of a malformed value.
+
+    Read on the worker's path, so a settings typo disables the pass rather
+    than raising and taking the whole scheduling tick with it.
+    """
+    raw = (settings or {}).get(VOICE_CONFIRM_SWEEP) if isinstance(settings, dict) else None
+    if not isinstance(raw, dict):
+        return False, None, SWEEP_DEFAULT_MINUTES
+    stage: uuid.UUID | None = None
+    value = raw.get("stage_id")
+    if value:
+        try:
+            stage = uuid.UUID(str(value))
+        except ValueError:
+            stage = None
+    try:
+        span = int(str(raw.get("minutes_before_end")))
+    except (TypeError, ValueError):
+        span = SWEEP_DEFAULT_MINUTES
+    if not 1 <= span <= SWEEP_MAX_MINUTES:
+        span = SWEEP_DEFAULT_MINUTES
+    return bool(raw.get("enabled")) and stage is not None, stage, span
+
+
+def write_confirm_sweep(
+    settings: Any,
+    *,
+    enabled: bool,
+    stage_id: uuid.UUID | None,
+    minutes_before_end: int,
+) -> dict[str, Any]:
+    existing = dict(settings) if isinstance(settings, dict) else {}
+    existing[VOICE_CONFIRM_SWEEP] = {
+        "enabled": enabled,
+        "stage_id": str(stage_id) if stage_id else None,
+        "minutes_before_end": minutes_before_end,
     }
     return existing

@@ -602,6 +602,21 @@ class AutoCallbackSetting(BaseModel):
     field_key: str | None = Field(default=None, max_length=64)
 
 
+class ConfirmSweepSetting(BaseModel):
+    """The day's last pass over the leads who said they would come back (docs/31)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: Ring what is still sitting in `stage_id` before calling hours close.
+    enabled: bool = False
+    #: Which stage holds them. The workspace's own stage, never one we invent.
+    stage_id: uuid.UUID | None = None
+    #: How long before the close of calling hours the pass runs.
+    minutes_before_end: int = Field(default=120, ge=1, le=480)
+    #: Read-only: how many leads are sitting in that stage right now.
+    waiting: int = 0
+
+
 class AutoCallSetting(BaseModel):
     """Whether new leads are called without anybody pressing a button (docs/30)."""
 

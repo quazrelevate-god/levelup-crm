@@ -56,7 +56,7 @@ __all__ = [
     "parse_callback",
 ]
 
-SOURCES = frozenset({"AUTO", "BULK", "CALLBACK", "MANUAL", "RETRY", "WORKFLOW"})
+SOURCES = frozenset({"AUTO", "BULK", "CALLBACK", "MANUAL", "RETRY", "SWEEP", "WORKFLOW"})
 #: A callback closer than this is not a callback; it is the call that just ended.
 _MIN_LEAD = dt.timedelta(minutes=2)
 #: Nobody means "call me in a year"; treat it as unreadable.
