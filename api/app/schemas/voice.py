@@ -521,6 +521,7 @@ class CallEligibilityRead(BaseModel):
     window: CallingWindowPayload | None
     timezone: str
 
+
 class ScheduledCallRead(BaseModel):
     """An AI call to be placed later (docs/22)."""
 
@@ -599,3 +600,20 @@ class AutoCallbackSetting(BaseModel):
     enabled: bool = False
     #: The lead field the call writes the asked-for time into.
     field_key: str | None = Field(default=None, max_length=64)
+
+
+class AutoCallSetting(BaseModel):
+    """Whether new leads are called without anybody pressing a button (docs/30)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: Call every lead that arrives in the initial stage.
+    enabled: bool = False
+    #: Ring again, later, a lead the AI could not reach.
+    retry_unanswered: bool = False
+    #: How long to wait before that retry.
+    retry_after_minutes: int = Field(default=15, ge=1, le=720)
+    #: How many retries one lead may get in a day.
+    retry_max_attempts: int = Field(default=1, ge=1, le=5)
+    #: Read-only: how many leads are queued and waiting right now.
+    waiting: int = 0

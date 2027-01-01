@@ -59,6 +59,7 @@ from app.permissions import FieldProjectionService, FieldWriteFilter, load_grant
 from app.schemas.common import Page, PageParams, page_params
 from app.schemas.voice import (
     AutoCallbackSetting,
+    AutoCallSetting,
     BulkCallCreate,
     BulkCallResult,
     BulkCallStatus,
@@ -106,7 +107,14 @@ from app.services.voice_history import CallWithLead, VoiceCallHistoryService
 from app.services.voice_hours import CallingHours, parse_calling_hours
 from app.services.voice_postcall import CallSummarizer, extractions_from_payload
 from app.services.voice_recordings import call_ending, open_recording, recording_url
-from app.services.voice_settings import read_auto_callback, write_auto_callback
+from app.services.voice_settings import (
+    read_auto_call,
+    read_auto_callback,
+    read_retry_unanswered,
+    write_auto_call,
+    write_auto_callback,
+    write_retry_unanswered,
+)
 from app.services.voice_variables import variable_catalogue
 from app.tenancy.scoping import WorkspaceScope, require_workspace, require_workspace_admin
 
@@ -1385,3 +1393,58 @@ async def put_auto_callback(
     scope.workspace.settings = settings
     await scope.session.commit()
     return AutoCallbackSetting(enabled=payload.enabled, field_key=payload.field_key)
+
+
+@router.get(
+    "/settings/voice-auto-call",
+    response_model=AutoCallSetting,
+    summary="Whether new leads are called automatically, and how retries are set",
+)
+async def get_auto_call(
+    scope: Annotated[WorkspaceScope, Depends(require_workspace_admin)],
+) -> AutoCallSetting:
+    retry, minutes, attempts = read_retry_unanswered(scope.workspace.settings)
+    waiting = (
+        await scope.session.execute(
+            select(func.count())
+            .select_from(VoiceScheduledCall)
+            .where(
+                VoiceScheduledCall.workspace_id == scope.session.workspace_id,
+                VoiceScheduledCall.status == "PENDING",
+            )
+        )
+    ).scalar() or 0
+    return AutoCallSetting(
+        enabled=read_auto_call(scope.workspace.settings),
+        retry_unanswered=retry,
+        retry_after_minutes=minutes,
+        retry_max_attempts=attempts,
+        waiting=int(waiting),
+    )
+
+
+@router.put(
+    "/settings/voice-auto-call",
+    response_model=AutoCallSetting,
+    summary="Switch automatic calling of new leads on or off",
+)
+async def put_auto_call(
+    payload: AutoCallSetting,
+    scope: Annotated[WorkspaceScope, Depends(require_workspace_admin)],
+) -> AutoCallSetting:
+    """Switching this on does not dial anything here.
+
+    The worker queues the waiting leads on its next pass and places them at
+    the account's concurrency limit, so the request returns at once however
+    many leads are sitting in the initial stage.
+    """
+    settings = write_auto_call(scope.workspace.settings, enabled=payload.enabled)
+    settings = write_retry_unanswered(
+        settings,
+        enabled=payload.retry_unanswered,
+        after_minutes=payload.retry_after_minutes,
+        max_attempts=payload.retry_max_attempts,
+    )
+    scope.workspace.settings = settings
+    await scope.session.commit()
+    return await get_auto_call(scope)

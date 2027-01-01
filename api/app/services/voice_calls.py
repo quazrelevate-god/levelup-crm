@@ -76,7 +76,7 @@ from app.models.enums import (
 from app.models.field import FieldOption, LeadField
 from app.models.lead import Action, Lead
 from app.models.pipeline import CallDisposition, Stage
-from app.models.voice import VoiceCallExecution
+from app.models.voice import VoiceCallExecution, VoiceScheduledCall
 from app.models.workspace import Workspace
 from app.schemas.voice import VoiceExecutionWebhook
 from app.services.actions import ActionWriter
@@ -117,6 +117,7 @@ from app.services.voice_settings import (
     read_auto_callback,
     read_never_call,
     read_outcome_stages,
+    read_retry_unanswered,
 )
 from app.services.wallet import WalletService
 from app.services.workflows import WorkflowEngine
@@ -605,9 +606,11 @@ class VoiceCallService:
         now: dt.datetime,
         callback_key: str | None,
         callback_before: Any,
+        failed: bool = False,
     ) -> None:
         """What a finished call sets in motion (docs/22): the callback the
-        lead asked for, and every workflow that starts on "AI call finished"."""
+        lead asked for, the retry of a call that never connected (docs/30),
+        and every workflow that starts on "AI call finished"."""
         if callback_key is not None and succeeded:
             said = (lead.values or {}).get(callback_key)
             if said not in (None, "") and said != callback_before:
@@ -617,6 +620,9 @@ class VoiceCallService:
                     actor_id=self._actor_id,
                     hours=self._calling_hours,
                 ).from_callback_request(lead, said=str(said), call_ended_at=now)
+
+        if failed:
+            await self._retry_unanswered(lead, now=now)
 
         ending = call_ending(row)
         data: dict[str, Any] = {
@@ -629,6 +635,66 @@ class VoiceCallService:
         }
         await WorkflowEngine(self._session, workspace=self._workspace).run_trigger(
             "voice.call_finished", lead, data
+        )
+
+    async def _retry_unanswered(self, lead: Lead, *, now: dt.datetime) -> None:
+        """Ring once more, later, a lead the AI could not reach (docs/30).
+
+        Only a **failed** call gets here — busy, no answer, switched off. A
+        call that connected and went nowhere was answered, and dialling that
+        person again a quarter of an hour later is harassment, not follow-up.
+        The caller decides that; this method trusts it.
+
+        `max_attempts` counts the retries already booked for this lead **in
+        the last day**, not for all time: a number nobody picks up is dropped
+        after a couple of tries today, and is a fresh lead again tomorrow if
+        someone queues it. Cancelled rows count too — the attempt was made.
+
+        A lead someone has since scheduled by hand keeps that call:
+        `ScheduledCallService.schedule` replaces the pending row, so the guard
+        is here rather than there. Outside calling hours the retry lands when
+        hours open, which `schedule` does for every source alike.
+        """
+        enabled, minutes, limit = read_retry_unanswered(self._workspace.settings)
+        if not enabled:
+            return
+        since = now - dt.timedelta(days=1)
+        rows = await self._session.execute(
+            select(func.count())
+            .select_from(VoiceScheduledCall)
+            .where(
+                VoiceScheduledCall.workspace_id == self._session.workspace_id,
+                VoiceScheduledCall.lead_id == lead.id,
+                VoiceScheduledCall.source == "RETRY",
+                VoiceScheduledCall.created_at >= since,
+            )
+        )
+        booked = int(rows.scalar() or 0)
+        if booked >= limit:
+            logger.info(
+                "voice.retry lead %s already had %s retries today; not booking another",
+                lead.id,
+                booked,
+            )
+            return
+        waiting = await ScheduledCallService(
+            self._session,
+            workspace=self._workspace,
+            actor_id=self._actor_id,
+            hours=self._calling_hours,
+        ).pending_for(lead.id)
+        if waiting is not None:
+            return
+        await ScheduledCallService(
+            self._session,
+            workspace=self._workspace,
+            actor_id=self._actor_id,
+            hours=self._calling_hours,
+        ).schedule(
+            lead,
+            due_at=now + dt.timedelta(minutes=minutes),
+            source="RETRY",
+            reason=f"The AI call was not answered; trying again in {minutes} minutes",
         )
 
     async def _ensure_not_excluded(self, lead: Lead) -> None:
@@ -1463,6 +1529,7 @@ class VoiceCallService:
                 now=now,
                 callback_key=callback_key if auto_callback else None,
                 callback_before=callback_before,
+                failed=call.failed,
             )
 
         # Tell the people who watch this lead, in the same transaction as the

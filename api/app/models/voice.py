@@ -250,7 +250,9 @@ class VoiceScheduledCall(TenantModel):
     due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     #: PENDING, PLACING, PLACED, CANCELLED, SKIPPED, FAILED.
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="PENDING")
-    #: CALLBACK (the lead asked), WORKFLOW, or MANUAL.
+    #: Who asked for this call: CALLBACK (the lead did), WORKFLOW, MANUAL,
+    #: BULK (someone picked a list), AUTO (the new-lead automation) or RETRY
+    #: (the AI could not reach them and is trying once more).
     source: Mapped[str] = mapped_column(String(20), nullable=False)
     #: A `VoiceCallPurpose` value, or None for an ordinary call.
     purpose: Mapped[str | None] = mapped_column(String(40))

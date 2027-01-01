@@ -405,3 +405,31 @@ export function useSetAutoCallback(workspaceId: string) {
     onSuccess: (saved) => client.setQueryData(['voice-auto-callback', workspaceId], saved),
   })
 }
+
+export interface AutoCall {
+  readonly enabled: boolean
+  readonly retry_unanswered: boolean
+  readonly retry_after_minutes: number
+  readonly retry_max_attempts: number
+  readonly waiting: number
+}
+
+export function useAutoCall(workspaceId: string) {
+  return useQuery({
+    queryKey: ['voice-auto-call', workspaceId],
+    queryFn: () => api.get<AutoCall>(`${base(workspaceId)}/settings/voice-auto-call`),
+    // The worker queues on its own clock, so the waiting count goes stale on
+    // its own; refreshing while the page is open is what makes the number
+    // mean anything.
+    refetchInterval: 20_000,
+  })
+}
+
+export function useSetAutoCall(workspaceId: string) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (body: Omit<AutoCall, 'waiting'>) =>
+      api.put<AutoCall>(`${base(workspaceId)}/settings/voice-auto-call`, body),
+    onSuccess: (saved) => client.setQueryData(['voice-auto-call', workspaceId], saved),
+  })
+}

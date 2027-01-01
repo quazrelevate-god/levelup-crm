@@ -39,7 +39,8 @@ from app.config import Settings
 from app.integrations.bolna import BolnaClient, HttpxBolnaClient, bolna_settings_from
 from app.models import Lead, VoiceCallExecution, VoiceScheduledCall, Workspace
 from app.models.automation import WorkflowRun
-from app.models.enums import ChangesetSource, VoiceCallPurpose, VoiceCallStatus
+from app.models.enums import ChangesetSource, StageKind, VoiceCallPurpose, VoiceCallStatus
+from app.models.pipeline import Stage
 from app.services.actions import ActionWriter
 from app.services.program_context import ProgramContextService
 from app.services.scheduled_calls import clamp_to_hours
@@ -47,6 +48,7 @@ from app.services.system_filters import system_lead_service
 from app.services.voice_calls import VoiceCallService
 from app.services.voice_context import VoiceContextService
 from app.services.voice_hours import parse_calling_hours
+from app.services.voice_settings import read_auto_call
 from app.services.workflows import WorkflowEngine
 from app.tenancy.session import ScopedSession
 
@@ -253,6 +255,96 @@ async def _account_calls_in_progress(raw: AsyncSession, now: dt.datetime) -> int
         )
     )
     return int(count.scalar_one())
+
+
+async def enqueue_auto_calls(
+    factory: async_sessionmaker[Any],
+    *,
+    clock: Callable[[], dt.datetime] | None = None,
+    at_most: int = 500,
+) -> dict[str, int]:
+    """Queue the new leads of every company that has asked for it (docs/30).
+
+    A lead qualifies when it sits in that company's **initial** stage and has
+    never had an AI call scheduled — in any state, for any reason. That second
+    half is what keeps this idempotent: a lead with no phone, or one the
+    never-AI-call rule covers, is queued once, refused once by
+    `VoiceCallService.trigger` with the reason on its timeline, and never
+    considered again. Without it the pass would re-queue that lead every
+    minute for as long as it sat in New.
+
+    It is also why a lead already waiting for a callback is left alone, and why
+    a lead that has been called before and has somehow returned to the initial
+    stage is not called a second time. Queuing is deliberately once-only; the
+    bulk button is there for anything a person wants to call again.
+
+    Nothing is placed here. These are `PENDING` rows due now, and
+    `place_due_calls` dials them at the account's concurrency limit like any
+    other queued call — so switching this on cannot flood Bolna.
+    """
+    now = (clock or (lambda: dt.datetime.now(dt.UTC)))()
+    totals = {"queued": 0, "companies": 0}
+
+    async with factory() as raw:
+        companies = list(
+            (await raw.execute(select(Workspace).where(Workspace.is_active.is_(True))))
+            .scalars()
+            .all()
+        )
+    wanted = [c.id for c in companies if read_auto_call(c.settings)]
+
+    for workspace_id in wanted:
+        async with factory() as raw:
+            initial = (
+                await raw.execute(
+                    select(Stage.id).where(
+                        Stage.workspace_id == workspace_id,
+                        Stage.kind == StageKind.INITIAL,
+                        Stage.is_archived.is_(False),
+                    )
+                )
+            ).scalar_one_or_none()
+            if initial is None:
+                continue
+            already = select(VoiceScheduledCall.id).where(
+                VoiceScheduledCall.lead_id == Lead.id,
+                VoiceScheduledCall.workspace_id == workspace_id,
+            )
+            leads = list(
+                (
+                    await raw.execute(
+                        select(Lead)
+                        .where(
+                            Lead.workspace_id == workspace_id,
+                            Lead.stage_id == initial,
+                            Lead.deleted_at.is_(None),
+                            ~already.exists(),
+                        )
+                        .order_by(Lead.created_at)
+                        .limit(at_most)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not leads:
+                continue
+            for lead in leads:
+                raw.add(
+                    VoiceScheduledCall(
+                        workspace_id=workspace_id,
+                        lead_id=lead.id,
+                        due_at=now,
+                        status="PENDING",
+                        source="AUTO",
+                        reason="A new lead, queued by the automatic calling setting",
+                    )
+                )
+            await raw.commit()
+            totals["queued"] += len(leads)
+            totals["companies"] += 1
+            logger.info("voice.auto_call queued %s new leads for %s", len(leads), workspace_id)
+    return totals
 
 
 async def place_due_calls(
