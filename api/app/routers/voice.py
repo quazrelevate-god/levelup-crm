@@ -40,6 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.api_keys import ApiKeyScope, require_api_key, resolve_api_key
 from app.auth.deps import CurrentUser, get_current_user
 from app.auth.operator import is_platform_operator, require_platform_operator
+from app.config import Settings
 from app.dependencies import get_session
 from app.errors import api_error
 from app.fields.registry import FieldValueError, ValidationContext, normalise_phone
@@ -102,7 +103,7 @@ from app.services.voice_context import VoiceContext, VoiceContextService
 from app.services.voice_eligibility import EligibilityService
 from app.services.voice_followup import VoiceFollowupService
 from app.services.voice_history import CallWithLead, VoiceCallHistoryService
-from app.services.voice_hours import parse_calling_hours
+from app.services.voice_hours import CallingHours, parse_calling_hours
 from app.services.voice_postcall import CallSummarizer, extractions_from_payload
 from app.services.voice_recordings import call_ending, open_recording, recording_url
 from app.services.voice_settings import read_auto_callback, write_auto_callback
@@ -220,11 +221,34 @@ def call_summarizer(request: Request) -> CallSummarizer | None:
     return None
 
 
+def _calling_hours_for(settings: Settings, user: CurrentUser) -> CallingHours | None:
+    """The permitted window, or `None` for the platform operator.
+
+    India's telemarketing rules allow commercial calls between 09:00 and 21:00,
+    and the CRM holds every member of every workspace to that. The operator is
+    whoever runs the deployment and tests it, so they are let through, using
+    the `None` that already means "no restriction" — a choice of window rather
+    than a second code path around the check.
+
+    Deliberately neither a workspace setting nor a permission: a client's own
+    admin must not be able to grant this to themselves, and nothing inside the
+    app can make anybody the operator (`app.auth.operator`).
+
+    Only the interactive trigger consults this. A *scheduled* call is placed by
+    the worker with no user at all, so it stays inside the window whoever
+    created it.
+    """
+    if is_platform_operator(settings, user):
+        return None
+    return parse_calling_hours(settings.voice_calling_hours)
+
+
 async def _voice_call_service(
     request: Request,
     scope: Annotated[WorkspaceScope, Depends(require_workspace)],
     leads: Annotated[LeadService, Depends(_lead_service)],
     voice: Annotated[VoiceContextService, Depends(_voice_service)],
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
 ) -> VoiceCallService:
     return VoiceCallService(
         scope.session,
@@ -237,7 +261,7 @@ async def _voice_call_service(
         match_by_phone=request.app.state.settings.bolna_match_by_phone,
         create_missing_leads=request.app.state.settings.bolna_create_missing_leads,
         program_context=ProgramContextService(request.app.state.settings.kb_base_url),
-        calling_hours=parse_calling_hours(request.app.state.settings.voice_calling_hours),
+        calling_hours=_calling_hours_for(request.app.state.settings, current_user),
         # `app.state.clock` is the test seam, like `bolna_client`.
         clock=getattr(request.app.state, "clock", None),
     )

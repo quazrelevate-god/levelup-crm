@@ -13,7 +13,7 @@ fixed clock.
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import pytest
 from fastapi import FastAPI
@@ -157,3 +157,69 @@ async def test_a_call_inside_the_window_goes_through(
 
     assert response.status_code == 200, response.text
     assert len(bolna.calls) == 1
+
+
+# --- the platform operator ------------------------------------------------------
+#
+# The operator runs the deployment and is the one who tests it, often outside
+# business hours. They are exempt. Nobody else is, and nothing inside the app
+# can make somebody the operator, so a client admin cannot grant it to
+# themselves (`app.auth.operator`).
+
+
+@pytest.fixture
+def name_operator(wired_app: FastAPI, hours_on: None) -> Callable[[str], None]:
+    """Name one address as this deployment's platform operator.
+
+    Depends on `hours_on`, whose teardown restores the untouched settings and
+    so undoes this too.
+    """
+
+    def _set(email: str) -> None:
+        current = wired_app.state.settings
+        wired_app.state.settings = current.model_copy(update={"platform_operator_emails": [email]})
+
+    return _set
+
+
+@pytest.mark.integration
+async def test_the_operator_may_call_outside_the_window(
+    api: AsyncClient,
+    wired_app: FastAPI,
+    ws: WorkspaceFixture,
+    bolna: RecordingBolnaClient,
+    name_operator: Callable[[str], None],
+) -> None:
+    name_operator(ws.owner.user.email)
+    wired_app.state.clock = lambda: _utc(16, 45)  # 22:15 in Kolkata
+
+    response = await _dial(api, ws)
+
+    assert response.status_code == 200, response.text
+    assert len(bolna.calls) == 1
+
+
+@pytest.mark.integration
+async def test_everybody_else_is_still_refused_at_the_same_moment(
+    api: AsyncClient,
+    db_session: AsyncSession,
+    wired_app: FastAPI,
+    ws: WorkspaceFixture,
+    bolna: RecordingBolnaClient,
+    name_operator: Callable[[str], None],
+) -> None:
+    """The exemption is keyed on the caller, not on the deployment.
+
+    Same hour, same workspace, same window — only the address differs. If this
+    ever passes the call through, the exemption has become a global switch.
+    """
+    name_operator("somebody-else@hours.example")
+    wired_app.state.clock = lambda: _utc(16, 45)  # 22:15 in Kolkata
+
+    response = await _dial(api, ws)
+
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "outside_calling_hours"
+    assert bolna.calls == []
+    rows = await db_session.execute(select(func.count()).select_from(VoiceCallExecution))
+    assert rows.scalar() == 0
