@@ -1306,6 +1306,11 @@ class VoiceCallService:
                 action.payload = updated
                 action.body = row.summary
 
+        # Read before the extraction writes, so a time the lead asked for on
+        # *this* call can be told from one that was already on the lead.
+        auto_callback, callback_key = read_auto_callback(self._workspace.settings)
+        callback_before = (lead.values or {}).get(callback_key) if callback_key else None
+
         # Extraction, only when this delivery is the first to bring any. A
         # delivery repeating extractions already applied must not apply them
         # twice (a second low-confidence note is still a duplicate entry).
@@ -1337,6 +1342,35 @@ class VoiceCallService:
         # A test call never moves a stage: it says nothing about the lead.
         if not row.is_test:
             await self._move_stage_for_outcome(lead, call, correcting=True)
+
+        # And what the call set in motion runs again, for the same reason the
+        # stage move does.
+        #
+        # Bolna sends the hangup first and the extracted data seconds later.
+        # The first delivery already ran every "AI call finished" workflow —
+        # against a lead whose extracted fields were still empty, so a workflow
+        # that asks "did they agree a consultation?" judged a blank and did
+        # nothing. Production, 2027-01-02: the summary landed at 06:29:44 and
+        # `consultation_outcome` at 06:30:01, seventeen seconds apart, and the
+        # lead stayed in the answered stage when the extraction said the
+        # customer would call back.
+        #
+        # Gated on the extraction having *written* something, so this is at
+        # most one further run per call and only when the first one was
+        # deciding blind. `"extraction" in reasons` already means this is the
+        # first delivery to carry any, so a repeat delivery cannot reach here.
+        # The callback the lead named is booked from here too — the field it
+        # reads was written moments ago, by the extraction above.
+        if extraction.written and not row.is_test:
+            await self._after_call(
+                lead,
+                row,
+                succeeded=call.succeeded,
+                now=now,
+                callback_key=callback_key if auto_callback else None,
+                callback_before=callback_before,
+                failed=call.failed,
+            )
 
         # A duration that only arrived now is billed now; one already billed is
         # not billed again (`settle_call` charges only what is still owed).
