@@ -45,6 +45,7 @@ import { useActionFieldTypes } from '@/features/fields/api'
 import { FieldInput } from '@/features/fields/FieldInput'
 import { inputTypeForWidget } from '@/features/fields/renderers'
 import { toDisplayString, toDisplayStringOr } from '@/lib/format'
+import { useAuth } from '@/features/auth/context'
 import { usePermissions } from '@/features/auth/usePermissions'
 import {
   useAddNote,
@@ -189,6 +190,7 @@ const ACTION_MESSAGES: Record<string, string> = {
 
 const DELETE_MESSAGES: Record<string, string> = {
   insufficient_permissions: 'Your permission template does not allow deleting leads.',
+  operator_only: 'Only the platform operator can delete a lead.',
 }
 
 function message(cause: unknown): string {
@@ -288,9 +290,12 @@ export function LeadDetail({
   const recordMessage = useRecordMessage(workspaceId)
   const renderTemplate = useRenderTemplate(workspaceId)
   const removeLead = useDeleteLead(workspaceId)
-  // The same capability the DELETE endpoint asks for, so the button is only
-  // hidden where the server would refuse it anyway.
-  const canDelete = usePermissions().can('leads', 'admin_access')
+  // Both halves of what the DELETE endpoint asks for, so the button is only
+  // shown where the server would actually allow it: the workspace capability,
+  // and the platform operator list that no workspace admin can edit.
+  const isAdminForLeads = usePermissions().can('leads', 'admin_access')
+  const { isOperator } = useAuth()
+  const canDelete = isAdminForLeads && isOperator
 
   async function handleDelete() {
     setError(null)

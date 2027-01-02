@@ -18,7 +18,9 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 from sqlalchemy import func, select
 
-from app.errors import api_error, not_found
+from app.auth.deps import CurrentUser, get_current_user
+from app.auth.operator import is_platform_operator
+from app.errors import api_error, forbidden, not_found
 from app.models.enums import ChangesetSource, StageKind, SystemActionKind, TemplateChannel
 from app.models.field import CustomActionType
 from app.models.lead import Action, Changeset
@@ -345,13 +347,26 @@ async def update_lead(
 )
 async def delete_lead(
     lead_id: uuid.UUID,
+    request: Request,
+    current_user: Annotated[CurrentUser, Depends(get_current_user)],
     scope: Annotated[WorkspaceScope, Depends(require_workspace)],
     service: Annotated[LeadService, Depends(_lead_service)],
 ) -> None:
-    # Deleting is not editing. A template that may correct a phone number must
-    # not thereby be able to take a lead off the board, so this asks for the
-    # admin capability rather than `add_or_update`.
+    """Take a lead off the board. The platform operator only.
+
+    Deleting is not editing: a template that may correct a phone number must
+    not thereby be able to remove the lead, so this asks for the admin
+    capability rather than `add_or_update`. And because a workspace admin can
+    hand the admin capability to any template they like, the capability alone
+    is not the line the deployment wants here — the operator list is, since
+    only the deployment's own environment can change it.
+    """
     _require(scope, "admin_access")
+    if not is_platform_operator(request.app.state.settings, current_user):
+        raise forbidden(
+            "operator_only",
+            "Only the platform operator can delete a lead.",
+        )
     await service.soft_delete(lead_id)
     await scope.session.commit()
 
