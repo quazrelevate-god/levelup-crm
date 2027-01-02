@@ -26,6 +26,7 @@ export interface Company {
   readonly minutes_this_month: number
   readonly low_balance: boolean
   readonly support_active: boolean
+  readonly ignore_calling_hours: boolean
   readonly features: Record<string, boolean>
   readonly created_at: string
 }
@@ -189,6 +190,7 @@ export function useUpdateCompany(id: string) {
       is_active?: boolean
       timezone?: string
       default_country_code?: string
+      ignore_calling_hours?: boolean
     }) => api.patch<Company>(`${BASE}/companies/${id}`, body),
     onSuccess: () => void invalidate(),
   })

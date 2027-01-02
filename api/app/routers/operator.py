@@ -47,6 +47,7 @@ from app.schemas.operator import (
 )
 from app.services.lead_ownership import LeadOwnership, get_lead_ownership
 from app.services.operator_console import FEATURE_INFO, CompanyRow, OperatorConsole
+from app.services.voice_settings import read_ignore_calling_hours
 from app.tenancy.features import DEFAULT_ENABLED, FEATURE_FLAGS
 from app.workers.scheduler import HEARTBEAT_KEY
 
@@ -96,6 +97,7 @@ def _company(row: CompanyRow) -> CompanyRead:
         minutes_this_month=row.minutes_this_month,
         low_balance=row.low_balance,
         support_active=row.support_active,
+        ignore_calling_hours=read_ignore_calling_hours(ws.settings),
         features={key: bool((ws.features or {}).get(key, False)) for key in sorted(FEATURE_FLAGS)},
         created_at=ws.created_at,
     )
@@ -229,6 +231,7 @@ async def update_company(
         is_active=payload.is_active,
         timezone=payload.timezone,
         default_country_code=payload.default_country_code,
+        ignore_calling_hours=payload.ignore_calling_hours,
     )
     await session.commit()
     return _company(await console.company(workspace_id))

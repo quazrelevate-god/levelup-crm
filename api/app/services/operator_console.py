@@ -53,6 +53,7 @@ from app.services.lead_ownership import LeadOwnership
 from app.services.members import MemberService
 from app.services.number_requests import NumberRequestService
 from app.services.provisioning import ROOT_TEMPLATE_NAME, WorkspaceProvisioner
+from app.services.voice_settings import read_ignore_calling_hours, write_ignore_calling_hours
 from app.services.wallet import WalletService
 from app.tenancy.features import FEATURE_FLAGS
 from app.tenancy.session import ScopedSession, bind_scope
@@ -383,6 +384,7 @@ class OperatorConsole:
         is_active: bool | None = None,
         timezone: str | None = None,
         default_country_code: str | None = None,
+        ignore_calling_hours: bool | None = None,
     ) -> Workspace:
         workspace = await self.workspace(workspace_id)
         changes: list[str] = []
@@ -402,6 +404,18 @@ class OperatorConsole:
             changes.append(f"Seats {workspace.seat_limit} → {seat_limit}")
             details["seat_limit"] = [workspace.seat_limit, seat_limit]
             workspace.seat_limit = seat_limit
+        if ignore_calling_hours is not None and ignore_calling_hours != read_ignore_calling_hours(
+            workspace.settings
+        ):
+            # Lifting a rule made for the people being called, so it is said
+            # plainly in the history rather than logged as a settings tweak.
+            changes.append(
+                "Calling hours ignored (testing)" if ignore_calling_hours else "Calling hours back"
+            )
+            details["ignore_calling_hours"] = ignore_calling_hours
+            workspace.settings = write_ignore_calling_hours(
+                workspace.settings, enabled=ignore_calling_hours
+            )
         if features is not None:
             unknown = set(features) - FEATURE_FLAGS
             if unknown:

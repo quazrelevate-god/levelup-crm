@@ -44,7 +44,7 @@ from app.models.workspace import Workspace
 from app.services.actions import ActionWriter
 from app.services.system_filters import lead_matches, parse_rule
 from app.services.voice_hours import CallingHours
-from app.services.voice_settings import read_never_call
+from app.services.voice_settings import read_ignore_calling_hours, read_never_call
 from app.services.work import TaskService
 from app.tenancy.session import ScopedSession
 
@@ -203,7 +203,11 @@ class ScheduledCallService:
         self._session = session
         self._workspace = workspace
         self._actor_id = actor_id
-        self._hours = hours
+        # One place decides the window for every caller. A company the operator
+        # has exempted keeps `None`, which already means "no restriction", so a
+        # retry or a lead-requested callback is not pushed to tomorrow morning
+        # while its first call was allowed to go out at midnight.
+        self._hours = None if read_ignore_calling_hours(workspace.settings) else hours
 
     async def list_calls(
         self,

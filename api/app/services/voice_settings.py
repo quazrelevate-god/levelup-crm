@@ -26,15 +26,18 @@ __all__ = [
     "SWEEP_MAX_MINUTES",
     "VOICE_AUTO_CALL",
     "VOICE_CONFIRM_SWEEP",
+    "VOICE_IGNORE_CALLING_HOURS",
     "VOICE_OUTCOME_STAGES",
     "VOICE_RETRY_UNANSWERED",
     "clear_outcome_stages",
     "read_auto_call",
     "read_confirm_sweep",
+    "read_ignore_calling_hours",
     "read_outcome_stages",
     "read_retry_unanswered",
     "write_auto_call",
     "write_confirm_sweep",
+    "write_ignore_calling_hours",
     "write_outcome_stages",
     "write_retry_unanswered",
 ]
@@ -268,4 +271,33 @@ def write_confirm_sweep(
         "stage_id": str(stage_id) if stage_id else None,
         "minutes_before_end": minutes_before_end,
     }
+    return existing
+
+
+# --- the calling-hours exemption -------------------------------------------------------------
+
+#: Set only from the operator console. A workspace admin cannot reach it: the
+#: 09:00-21:00 window exists for the people being called, not for the client's
+#: convenience, so the client must not be able to lift it from inside their own
+#: CRM. `routers/voice._calling_hours_for` already lets the operator through on
+#: an interactive call; this is the same exemption for the worker, which places
+#: scheduled calls with no user at all and so has nobody to check.
+VOICE_IGNORE_CALLING_HOURS = "voice_ignore_calling_hours"
+
+
+def read_ignore_calling_hours(settings: Any) -> bool:
+    """Whether this workspace's scheduled calls may be placed at any hour."""
+    if not isinstance(settings, dict):
+        return False
+    return settings.get(VOICE_IGNORE_CALLING_HOURS) is True
+
+
+def write_ignore_calling_hours(settings: Any, *, enabled: bool) -> dict[str, Any]:
+    existing = dict(settings or {})
+    if enabled:
+        existing[VOICE_IGNORE_CALLING_HOURS] = True
+    else:
+        # Removed rather than stored as `false`, so a workspace that was never
+        # exempt and one whose exemption was lifted read identically.
+        existing.pop(VOICE_IGNORE_CALLING_HOURS, None)
     return existing

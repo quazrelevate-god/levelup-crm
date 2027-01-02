@@ -69,6 +69,9 @@ class CompanyRead(BaseModel):
     low_balance: bool
     #: The operator is inside this company right now.
     support_active: bool
+    #: Scheduled AI calls for this company ignore the 09:00-21:00 window.
+    #: Set here and nowhere else — a client's own admin cannot reach it.
+    ignore_calling_hours: bool
     features: dict[str, bool]
     created_at: dt.datetime
 
@@ -116,6 +119,7 @@ class CompanyUpdate(BaseModel):
     is_active: bool | None = None
     timezone: str | None = Field(default=None, max_length=64)
     default_country_code: str | None = Field(default=None, pattern=r"^\d{1,4}$")
+    ignore_calling_hours: bool | None = None
 
     @field_validator("timezone")
     @classmethod

@@ -49,7 +49,11 @@ from app.services.system_filters import system_lead_service
 from app.services.voice_calls import VoiceCallService
 from app.services.voice_context import VoiceContextService
 from app.services.voice_hours import parse_calling_hours
-from app.services.voice_settings import read_auto_call, read_confirm_sweep
+from app.services.voice_settings import (
+    read_auto_call,
+    read_confirm_sweep,
+    read_ignore_calling_hours,
+)
 from app.services.workflows import WorkflowEngine
 from app.tenancy.session import ScopedSession
 
@@ -160,7 +164,14 @@ async def _place_one(
     now: dt.datetime,
 ) -> Placement:
     session = ScopedSession(raw, workspace.id)
-    hours = parse_calling_hours(settings.voice_calling_hours)
+    # `None` is the value that already means "no restriction", so an exempt
+    # company takes the same path as a deployment with no window configured
+    # rather than a second branch around the check.
+    hours = (
+        None
+        if read_ignore_calling_hours(workspace.settings)
+        else parse_calling_hours(settings.voice_calling_hours)
+    )
     lead = await session.get(Lead, row.lead_id)
     if lead is None or lead.deleted_at is not None:
         row.status, row.last_error = "SKIPPED", "The lead no longer exists"

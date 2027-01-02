@@ -34,7 +34,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.api_keys import ApiKeyScope, require_api_key, resolve_api_key
@@ -1441,7 +1441,20 @@ async def put_auto_call(
     The worker queues the waiting leads on its next pass and places them at
     the account's concurrency limit, so the request returns at once however
     many leads are sitting in the initial stage.
+
+    Switching it **off** empties the queue it filled. A row this setting
+    queued but never dialled is deleted rather than cancelled, because
+    `enqueue_auto_calls` skips a lead that has any scheduled call against it in
+    any state — so a cancelled row would leave the lead permanently unreachable
+    by the very switch that queued it. Deleting restores the lead to exactly
+    what it was, and switching back on queues it afresh.
+
+    Only this setting's own work is dropped: a callback the lead asked for, a
+    workflow's call, the evening sweep and anything a person booked by hand are
+    nobody else's to cancel. A call already being placed is left alone too —
+    the phone may already be ringing, and nothing here can unring it.
     """
+    was_on = read_auto_call(scope.workspace.settings)
     settings = write_auto_call(scope.workspace.settings, enabled=payload.enabled)
     settings = write_retry_unanswered(
         settings,
@@ -1450,6 +1463,14 @@ async def put_auto_call(
         max_attempts=payload.retry_max_attempts,
     )
     scope.workspace.settings = settings
+    if was_on and not payload.enabled:
+        await scope.session.execute(
+            delete(VoiceScheduledCall).where(
+                VoiceScheduledCall.workspace_id == scope.session.workspace_id,
+                VoiceScheduledCall.status == "PENDING",
+                VoiceScheduledCall.source.in_(("AUTO", "RETRY")),
+            )
+        )
     await scope.session.commit()
     return await get_auto_call(scope)
 

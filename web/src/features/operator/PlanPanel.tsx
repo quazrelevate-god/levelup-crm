@@ -114,6 +114,35 @@ export function PlanPanel({ company }: { readonly company: Company }) {
         </CardContent>
       </Card>
 
+      <Card className={company.ignore_calling_hours ? 'border-amber-500/60' : undefined}>
+        <CardHeader>
+          <CardTitle>Calling hours</CardTitle>
+          <CardDescription>
+            AI calls are placed between 09:00 and 21:00 in the company's own timezone, which is
+            what India's telemarketing rules allow. Lift it only to test, and put it back.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <label className="flex cursor-pointer items-start gap-3 rounded-lg border p-3">
+            <Switch
+              aria-label="Ignore calling hours for this company"
+              disabled={update.isPending}
+              checked={company.ignore_calling_hours}
+              onCheckedChange={(on) => update.mutate({ ignore_calling_hours: on })}
+              data-testid="ignore-calling-hours"
+            />
+            <span className="text-sm">
+              <span className="block font-medium">Ignore calling hours — testing</span>
+              <span className="text-muted-foreground text-xs">
+                {company.ignore_calling_hours
+                  ? 'Scheduled calls go out at any hour, including the middle of the night.'
+                  : 'Scheduled calls wait for the window, as they should in production.'}
+              </span>
+            </span>
+          </label>
+        </CardContent>
+      </Card>
+
       <Card className={company.is_active ? 'border-destructive/40' : 'border-emerald-500/40'}>
         <CardHeader>
           <CardTitle>

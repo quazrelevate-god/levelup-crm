@@ -59,6 +59,7 @@ from app.services.leads import LeadService
 from app.services.scheduled_calls import ScheduledCallService, clamp_to_hours
 from app.services.system_filters import lead_matches, parse_rule, system_lead_service
 from app.services.voice_hours import parse_calling_hours
+from app.services.voice_settings import read_ignore_calling_hours
 from app.tenancy.session import ScopedSession
 
 __all__ = [
@@ -932,7 +933,11 @@ class WorkflowEngine:
         due = clamp_to_hours(
             self._clock(),
             timezone=self._workspace.timezone,
-            hours=parse_calling_hours(get_settings().voice_calling_hours),
+            hours=(
+                None
+                if read_ignore_calling_hours(self._workspace.settings)
+                else parse_calling_hours(get_settings().voice_calling_hours)
+            ),
         )
         if mode == "test":
             return (
