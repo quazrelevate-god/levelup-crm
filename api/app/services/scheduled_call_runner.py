@@ -33,7 +33,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
@@ -44,7 +44,7 @@ from app.models.enums import ChangesetSource, StageKind, VoiceCallPurpose, Voice
 from app.models.pipeline import Stage
 from app.services.actions import ActionWriter
 from app.services.program_context import ProgramContextService
-from app.services.scheduled_calls import clamp_to_hours
+from app.services.scheduled_calls import BATCH_SOURCES, clamp_to_hours
 from app.services.system_filters import system_lead_service
 from app.services.voice_calls import VoiceCallService
 from app.services.voice_context import VoiceContextService
@@ -474,6 +474,12 @@ async def place_due_calls(
 ) -> dict[str, int]:
     """Place what is due, up to the free call slots on the Bolna account.
 
+    Appointments before batch work, each oldest first (`BATCH_SOURCES`). A
+    retry, a callback the lead asked for, a workflow's follow-up and a call
+    somebody just pressed were all promised for a time; the first call to a
+    new lead was not. Ordered by due time alone, a batch queued at noon takes
+    every slot ahead of the 12:15 retry sitting behind it.
+
     A refusal that is about the company rather than the lead — outside calling
     hours, an empty wallet, Bolna unreachable — stops that company's pass: the
     next lead would be refused for the same reason.
@@ -489,7 +495,10 @@ async def place_due_calls(
                 await raw.execute(
                     select(VoiceScheduledCall.workspace_id, VoiceScheduledCall.id)
                     .where(VoiceScheduledCall.status == "PENDING", VoiceScheduledCall.due_at <= now)
-                    .order_by(VoiceScheduledCall.due_at)
+                    .order_by(
+                        case((VoiceScheduledCall.source.in_(sorted(BATCH_SOURCES)), 1), else_=0),
+                        VoiceScheduledCall.due_at,
+                    )
                 )
             ).all()
         )

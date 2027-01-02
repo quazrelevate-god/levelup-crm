@@ -49,6 +49,7 @@ from app.services.work import TaskService
 from app.tenancy.session import ScopedSession
 
 __all__ = [
+    "BATCH_SOURCES",
     "SOURCES",
     "BulkQueued",
     "ScheduledCallService",
@@ -57,6 +58,29 @@ __all__ = [
 ]
 
 SOURCES = frozenset({"AUTO", "BULK", "CALLBACK", "MANUAL", "RETRY", "SWEEP", "WORKFLOW"})
+
+#: Batch work: nobody is waiting for a particular minute.
+#:
+#: `AUTO` is the first call to a lead that has just arrived and `BULK` is
+#: somebody calling a filter's worth of leads. Both are work to get through,
+#: and a lead that is rung at 12:19 rather than 12:14 has lost nothing.
+#:
+#: Every other source is an appointment. A `RETRY` was promised a quarter of
+#: an hour ago to a phone that did not answer; a `CALLBACK` is the time the
+#: lead themselves named; `SWEEP` and `WORKFLOW` are the follow-ups an
+#: automation booked; `MANUAL` is somebody pressing a button and watching. Run
+#: strictly by due time, a batch queued at noon takes every slot ahead of the
+#: 12:15 retry behind it, and on a company whose leads mostly do not answer the
+#: retries never get a turn at all. So the queue is ordered by this first and
+#: by due time second: an appointment that has come due takes the next free
+#: slot, and the batch fills what is left.
+#:
+#: A slot is never *held* for an appointment that is not yet due. At 12:14 the
+#: 12:15 retry does not exist yet as far as the queue is concerned and the
+#: batch carries on; at 12:15 it goes to the front and takes the next call that
+#: ends. Reserving slots in advance would idle the account for the minutes in
+#: between, which costs every other lead in the queue.
+BATCH_SOURCES = frozenset({"AUTO", "BULK"})
 #: A callback closer than this is not a callback; it is the call that just ended.
 _MIN_LEAD = dt.timedelta(minutes=2)
 #: Nobody means "call me in a year"; treat it as unreadable.
