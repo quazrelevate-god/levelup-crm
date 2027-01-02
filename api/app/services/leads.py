@@ -380,6 +380,17 @@ class LeadService:
             assignee_id=assignee_id,
             rating=rating,
             created_by_id=self._actor_id,
+            # Approved for AI calling from the moment it arrives (docs/15).
+            # The switch on the lead screen was a per-lead gate a person had to
+            # flip before a batch would dial, which on a workspace taking leads
+            # from an ad form means opening every one of them to press the same
+            # button. Whoever switches the company's AI calling on has made
+            # that decision once, for the pipeline; asking again per lead is
+            # not a second safeguard, it is a queue of identical clicks. The
+            # switch stays, and still means something: it is now how a lead is
+            # *taken out* of AI calling, which is the case that needs a person.
+            voice_approved_at=dt.datetime.now(dt.UTC),
+            voice_approved_by_id=self._actor_id,
         )
         self._session.add(lead)
         self._refresh_search_vector(lead)

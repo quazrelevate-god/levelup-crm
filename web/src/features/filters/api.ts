@@ -33,6 +33,21 @@ function base(workspaceId: string): string {
 export const LEAD_LIST_POLL_MS = 60_000
 
 /**
+ * The same list while the AI is working through a batch.
+ *
+ * A minute is right for leads trickling in from an ad form, and far too slow
+ * to watch a call land: the operator sees the lead ring, sees the summary
+ * written on the lead screen, and the row behind it still says New for most of
+ * a minute. Reported from production, 2027-01-02, as "it only moves after I
+ * refresh the page". It was never stale — just a minute behind.
+ *
+ * Ten seconds costs six list queries a minute on one focused tab, and only on
+ * the tabs of a company whose AI calling is switched on. When it is off the
+ * list falls back to the minute.
+ */
+export const LEAD_LIST_CALLING_POLL_MS = 10_000
+
+/**
  * The lead list, filtered.
  *
  * `keepPreviousData` matters more here than it looks: without it, paging or
@@ -49,12 +64,16 @@ export const LEAD_LIST_POLL_MS = 60_000
  * tabs do not poll at all — `refetchIntervalInBackground` stays false, so a
  * forgotten tab costs nothing until it is looked at again.
  */
-export function useLeadSearch(workspaceId: string, request: LeadSearchRequest) {
+export function useLeadSearch(
+  workspaceId: string,
+  request: LeadSearchRequest,
+  options: { readonly refetchInterval?: number } = {},
+) {
   return useQuery({
     queryKey: ['lead-search', workspaceId, request] as const,
     placeholderData: (previous) => previous,
     queryFn: () => api.post<Page<Lead>>(`${base(workspaceId)}/leads/search`, request),
-    refetchInterval: LEAD_LIST_POLL_MS,
+    refetchInterval: options.refetchInterval ?? LEAD_LIST_POLL_MS,
     refetchIntervalInBackground: false,
   })
 }

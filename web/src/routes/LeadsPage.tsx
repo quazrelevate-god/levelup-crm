@@ -46,6 +46,7 @@ import { FieldInput } from '@/features/fields/FieldInput'
 import {
   useArchiveFilter,
   useCreateFilter,
+  LEAD_LIST_CALLING_POLL_MS,
   useLeadSearch,
   useSaveLayout,
   useSavedFilters,
@@ -53,6 +54,7 @@ import {
 } from '@/features/filters/api'
 import { FilterBuilder } from '@/features/filters/FilterBuilder'
 import { AutoCallToggle } from '@/features/automation/AutoCallToggle'
+import { useAutoCall } from '@/features/automation/api'
 import { BulkAiCall } from '@/features/calls/BulkAiCall'
 import { useCreateLead, useLead, useMessageTemplates } from '@/features/leads/api'
 import { ColumnPicker } from '@/features/leads/ColumnPicker'
@@ -171,20 +173,30 @@ export function LeadsPage() {
 
   const columns = layout.data?.columns ?? DEFAULT_COLUMNS
 
-  const results = useLeadSearch(workspaceId, {
-    filter: filterNode.children.length > 0 ? filterNode : null,
-    q: search.trim() || null,
-    sort,
-    limit: PAGE_SIZE,
-    offset,
-    // Only the workspace's own fields need hydrating — the built-ins are real
-    // columns on `leads` and always come back. Narrowing here is what keeps a
-    // fifty-field workspace from shipping fifty values per row to draw four.
-    columns: columns.filter((id) => !BUILTIN_COLUMN_IDS.has(id)),
-    stage_id: quick.stageId,
-    assignee_id: quick.mine ? myMembershipId : null,
-    unassigned: quick.unassigned,
-  })
+  // Whether this company's AI calling is switched on decides how closely the
+  // list follows itself. The toggle in this page's header asks for the same
+  // setting under the same query key, so this reads its cache rather than
+  // making a second request.
+  const autoCall = useAutoCall(workspaceId)
+
+  const results = useLeadSearch(
+    workspaceId,
+    {
+      filter: filterNode.children.length > 0 ? filterNode : null,
+      q: search.trim() || null,
+      sort,
+      limit: PAGE_SIZE,
+      offset,
+      // Only the workspace's own fields need hydrating — the built-ins are real
+      // columns on `leads` and always come back. Narrowing here is what keeps a
+      // fifty-field workspace from shipping fifty values per row to draw four.
+      columns: columns.filter((id) => !BUILTIN_COLUMN_IDS.has(id)),
+      stage_id: quick.stageId,
+      assignee_id: quick.mine ? myMembershipId : null,
+      unassigned: quick.unassigned,
+    },
+    autoCall.data?.enabled ? { refetchInterval: LEAD_LIST_CALLING_POLL_MS } : {},
+  )
 
   // Any change to what is being asked returns the reader to the first page.
   // Paging is a position within one result set, and silently keeping page 40

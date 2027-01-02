@@ -108,10 +108,9 @@ function awaitingSummaryUpgrade(items: readonly LeadAction[] | undefined): boole
  *   otherwise                  settled, stop
  */
 /**
- * Approved for AI calling (docs/15). Batch calls dial approved leads only, so
- * this is the look before a lead is called: check what the agent will know
- * below, then switch it on. The "AI Call" button does not need it — pressing
- * that is choosing this lead there and then.
+ * Approved for AI calling (docs/15). A lead arrives approved, so this switch is
+ * read as the way *out* of AI calling: the person nobody should ring again.
+ * Switching it back on is an ordinary correction.
  */
 function VoiceApprovalSwitch({
   approvedAt,
@@ -140,8 +139,8 @@ function VoiceApprovalSwitch({
       </div>
       <p className="text-muted-foreground text-xs">
         {approved
-          ? `Approved ${new Date(approvedAt).toLocaleString()}. Batch calls will include this lead.`
-          : 'Batch calls skip this lead until it is approved. Check what the agent will know below first.'}
+          ? `Approved ${new Date(approvedAt).toLocaleString()}. The AI may call this lead.`
+          : 'Taken out of AI calling. Switch it back on to let the AI call this lead again.'}
       </p>
       {error ? (
         <p role="alert" className="text-destructive text-xs">
